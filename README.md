@@ -2,6 +2,12 @@
 
 NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 和 TypeScript 构建前端，Go 服务在 8443 直接提供 HTTPS，SQLite 保存邀请、授权、访客密钥、流量和操作记录。管理地址为 `https://公网IPv4:8443/admin`，无需域名。
 
+## 许可证
+
+本仓库的原创代码和文档采用 [MIT + NO CLAUDE（MITNC-1.0）](./LICENSE)，标识为 `LicenseRef-MITNC-1.0`。第 2 条排除了 Anthropic 及条款列明的相关方。复制或再分发时请保留版权声明、许可声明和排除条款。
+
+第三方依赖沿用各自的许可证。服务端直接链接 [sing-box](https://github.com/SagerNet/sing-box#license)，其许可证为 GPL-3.0-or-later。MITNC-1.0 的排除条款与 [GPLv3 第 10 条](https://www.gnu.org/licenses/gpl-3.0.html#section10) 对额外限制的规定存在冲突。分发包含 sing-box 的服务端二进制文件前，请先解决许可证兼容性问题。
+
 ## 给玩家分发共享授权
 
 1. 登录后台，点「创建分享 → 共享授权」，填写共享组备注。保留「自动」和「双节点」即可让玩家选择客户端。

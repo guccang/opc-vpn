@@ -1,6 +1,7 @@
 {
   "name": "nodehub",
   "version": "1.0.0",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "",
   "scripts": {
     "build": "vite build"
