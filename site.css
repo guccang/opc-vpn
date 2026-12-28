@@ -1226,14 +1226,24 @@ progress::-moz-progress-bar {
   border: 1px solid var(--line);
   border-radius: 10px;
 }
-.slot-guide strong,
+.slot-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+}
+.slot-row input {
+  width: 94px;
+  height: 38px;
+}
+.slot-row label {
+  margin: 0;
+}
+.slot-row label,
 .shared-live {
   color: var(--green);
   font-variant-numeric: tabular-nums;
   font-weight: 600;
-}
-.slot-guide strong {
-  font-size: 14px;
 }
 .slot-guide p {
   font-size: 13px;

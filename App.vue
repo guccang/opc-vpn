@@ -82,8 +82,12 @@ const guests = ref<any[]>([]),
   client = ref(""),
   code = ref("");
 const usage = ref<Usage>({ total: { up: 0, down: 0 }, days: [] });
+// 创建时使用服务端下发的新组默认值，打开旧组时使用它自己的并发上限。
+const defaultConnectionLimit = ref(0);
+const maxConnectionLimit = ref(0);
 const form = reactive({
   shared: false,
+  connectionLimit: 0,
   policy: draft(),
   name: "",
   minutes: 10,
@@ -118,7 +122,7 @@ const shareText = computed(() => {
     "\n使用授权 · " +
     describe(form.policy) +
     (form.shared
-      ? "\n全组共享流量和期限，最多同时 10 条代理连接。满额请稍后重试。"
+      ? `\n全组共享流量和期限，最多同时 ${result.value.connectionLimit} 条代理连接。满额请稍后重试。`
       : "") +
     "\n邀请有效期至 " +
     until +
@@ -177,6 +181,8 @@ async function run(fn: () => Promise<void>) {
 // 管理员数据仅在通过身份校验后加载。
 async function refresh() {
   const data = await api("list");
+  defaultConnectionLimit.value = data.defaultConnectionLimit;
+  maxConnectionLimit.value = data.maxConnectionLimit;
   guests.value = data.guests;
   events.value = data.events;
   page.value = "admin";
@@ -276,6 +282,7 @@ function open(action: string, g: any = null) {
   Object.assign(form, {
     name: g?.name || "",
     shared: Boolean(g?.connectionLimit),
+    connectionLimit: g?.connectionLimit || defaultConnectionLimit.value,
     policy: draft(g?.plan),
     minutes: 10,
     quota: 1,
@@ -366,6 +373,8 @@ function submit() {
     const data = await api(action, {
       ...form,
       quota: form.shared ? 0 : form.quota,
+      connectionLimit:
+        form.shared && action === "create" ? form.connectionLimit : undefined,
       id: target.value?.id,
     });
     if (data.url) {
@@ -559,8 +568,7 @@ const labels: Record<string, string> = {
           </p>
           <p class="policy-note">{{ describe(info.policy) }}</p>
           <p v-if="info.shared" class="minor">
-            全组共用期限、流量和 10
-            条代理连接。一个人可占多条，满额请稍后重试。领取不占用连接。
+            全组共用期限、流量和 {{ info.connectionLimit }} 条代理连接。一个人可占多条，满额请稍后重试。领取不占用连接。
           </p>
           <div class="hint">
             <Clock3 />邀请剩余时间 <b>{{ left(info.expires) }}</b>
@@ -595,7 +603,9 @@ const labels: Record<string, string> = {
           <p>
             {{ clients[client] }} ·
             {{
-              result.shared ? "全组共享，最多 10 条并发连接" : "仅供本人使用"
+              result.shared
+                ? `全组共享，最多 ${result.connectionLimit} 条并发连接`
+                : "仅供本人使用"
             }}
           </p>
           <p class="policy-note">{{ describe(result.policy) }}</p>
@@ -747,10 +757,10 @@ const labels: Record<string, string> = {
                     <small
                       v-if="g.connectionLimit"
                       class="shared-live"
-                      :class="{ filled: g.connections === g.connectionLimit }"
+                      :class="{ filled: g.connections >= g.connectionLimit }"
                       >共享 {{ g.connections ?? "—" }} /
                       {{ g.connectionLimit }} 条{{
-                        g.connections === g.connectionLimit ? " · 已满" : ""
+                        g.connections >= g.connectionLimit ? " · 已满" : ""
                       }}</small
                     >
                     <small
@@ -877,6 +887,7 @@ const labels: Record<string, string> = {
         :plan="target.plan"
         :connections="target.connections"
         :limit="target.connectionLimit"
+        :max-limit="maxConnectionLimit"
         :usage="usage"
         :busy="busy"
         :error="error"
@@ -914,7 +925,7 @@ const labels: Record<string, string> = {
             {{ left(result.expires) }} ·
             {{
               form.shared
-                ? "不限次领取 · 共享 10 条并发连接"
+                ? `不限次领取 · 共享 ${result.connectionLimit} 条并发连接`
                 : form.quota + " 次兑换"
             }}
           </p>
@@ -1161,13 +1172,12 @@ const labels: Record<string, string> = {
               <div>
                 <section v-if="modal === 'create'" class="new-plan">
                   <h3><CalendarClock />使用授权</h3>
-                  <div v-if="form.shared" class="slot-guide">
-                    <strong>全组最多同时 10 条连接</strong>
-                    <p>
-                      同一链接可发给上千人，领取不占名额。一个玩家可占多条，满额时拒绝新连接。两条线路共用期限和流量。
-                    </p>
-                  </div>
-                  <PlanFields v-model="form.policy" />
+                  <PlanFields
+                    v-model="form.policy"
+                    v-model:connection-limit="form.connectionLimit"
+                    :shared="form.shared"
+                    :max-limit="maxConnectionLimit"
+                  />
                 </section>
                 <label>提取码（可选）</label>
                 <div class="field">

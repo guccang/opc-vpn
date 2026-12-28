@@ -29,6 +29,7 @@ import {
 const props = defineProps<{
   name: string;
   limit: number;
+  maxLimit: number;
   connections: number | null;
   plan: Plan;
   usage: Usage;
@@ -46,6 +47,8 @@ const tab = ref("overview");
 const action = ref("");
 const amount = ref<number>(0);
 const edit = ref(draft(props.plan));
+const limitDraft = ref(props.limit);
+const full = computed(() => (props.connections ?? 0) >= props.limit);
 const total = computed(() => props.plan.up + props.plan.down);
 const labels: Record<string, string> = {
   pause: "暂停授权",
@@ -63,6 +66,7 @@ function choose(key: string) {
 // 返回概览或切换标签，切换时恢复已保存的数值。
 function section(key: string) {
   edit.value = draft(props.plan);
+  limitDraft.value = props.limit;
   choose("");
   tab.value = key;
 }
@@ -70,7 +74,11 @@ function section(key: string) {
 function submit() {
   if (props.busy || props.plan.state === "disabled") return;
   if (tab.value === "edit")
-    emit("send", { action: "save", policy: edit.value });
+    emit("send", {
+      action: "save",
+      policy: edit.value,
+      connectionLimit: props.limit ? limitDraft.value : undefined,
+    });
   else if (action.value)
     emit("send", {
       action: action.value,
@@ -156,9 +164,9 @@ function submit() {
       <dl class="facts">
         <template v-if="limit"
           ><dt>共享并发连接</dt>
-          <dd :class="{ red: connections === limit }">
+          <dd :class="{ red: full }">
             {{ connections ?? "—" }} / {{ limit }} 条{{
-              connections === limit ? " · 已满" : ""
+              full ? " · 已满" : ""
             }}
           </dd></template
         >
@@ -234,7 +242,7 @@ function submit() {
             </button>
           </div>
           <p class="minor">
-            在「修改限制」中设置日期或配额。暂停可恢复，停用会永久注销凭据。
+            在「修改限制」中设置期限、流量{{ limit ? "和并发上限" : "" }}。暂停可恢复，停用会永久注销凭据。
           </p>
           <div class="manage-more">
             <button
@@ -301,7 +309,16 @@ function submit() {
       </template>
     </template>
     <template v-else-if="tab === 'edit'">
-      <PlanFields v-model="edit" :activated="plan.activated" />
+      <PlanFields
+        v-model="edit"
+        v-model:connection-limit="limitDraft"
+        :activated="plan.activated"
+        :shared="limit > 0"
+        :max-limit="maxLimit"
+      />
+      <p v-if="limit && limitDraft < limit" class="minor">
+        调低上限会保留已有连接，占用降至新上限以下后才接受新连接。
+      </p>
       <p
         class="warning"
         v-if="

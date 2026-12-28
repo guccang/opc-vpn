@@ -29,7 +29,7 @@ func startLocalClient(t *testing.T, port, dst int, out obj) {
 	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
 }
 
-// 同一来源同时持有十条代理连接。验证第十一条不会拨号，也不会影响旧连接。
+// 同一来源在线调整双线路的共享上限，验证新增准入、已有连接和 UDP 会话。
 func TestSharedRoutes(t *testing.T) {
 	host := "127.0.0.1"
 	dest, err := net.Listen("tcp", host+":0")
@@ -65,7 +65,7 @@ func TestSharedRoutes(t *testing.T) {
 	defer h.db.Close()
 	e := newEngine(h.db, host)
 	uid, key := uuid.NewString(), newPSK()
-	h.meters.publish([]rowPlan{{id: 1, shared: true, plan: plan{State: "active"}}}, nil)
+	h.meters.publish([]rowPlan{{id: 1, shared: true, plan: plan{State: "active", ConnectionLimit: 10}}}, nil)
 	ins := []obj{
 		{"type": "vless", "listen": host, "listen_port": 33578, "users": []obj{{"name": "guest-1", "uuid": uid, "flow": "xtls-rprx-vision"}}, "tls": obj{"enabled": true, "server_name": sni, "reality": obj{"enabled": true, "handshake": obj{"server": sni, "server_port": 443}, "private_key": e.Private, "short_id": []string{e.Short}}}},
 		{"type": "shadowsocks", "listen": host, "listen_port": 33579, "method": cipher, "password": e.SS, "users": []obj{{"name": "guest-1", "password": key}}}}
@@ -125,27 +125,40 @@ func TestSharedRoutes(t *testing.T) {
 	if echo(dial("tcp", ":33582")) || accepts.Load() != 10 {
 		t.Fatal("超限拨号")
 	}
+	// 直接向已有引擎发布新上限，已持有的十条连接仍占名额。
+	h.meters.publish([]rowPlan{{id: 1, shared: true, plan: plan{State: "active", ConnectionLimit: 20}}}, nil)
+	for i := 10; i < 20; i++ {
+		c := dial("tcp", []string{":33582", ":33583"}[i%2])
+		if !echo(c) {
+			t.Fatalf("调整后第 %d 条连接失败", i+1)
+		}
+		held = append(held, c)
+	}
+	count(20)
+	if echo(dial("tcp", ":33582")) || accepts.Load() != 20 {
+		t.Fatal("第 21 条连接未被拒绝")
+	}
 	for _, c := range held {
 		if !echo(c) {
 			t.Fatal("原有连接中断")
 		}
 	}
 	_ = held[0].Close()
-	count(9)
+	count(19)
 	c := dial("tcp", ":33583")
 	if !echo(c) {
 		t.Fatal("连接关闭后未归还名额")
 	}
-	count(10)
+	count(20)
 	_ = c.Close()
-	count(9)
+	count(19)
 	u := dial("udp", ":33582")
 	if !echo(u) || !echo(u) {
 		t.Fatal("UDP 会话未复用")
 	}
-	count(10)
-	if echo(dial("tcp", ":33583")) || accepts.Load() != 11 {
+	count(20)
+	if echo(dial("tcp", ":33583")) || accepts.Load() != 21 {
 		t.Fatal("混合会话超限")
 	}
-	t.Log("双线路共用 10 个名额，拒绝第 11 条，关闭后可以补位，UDP 数据包复用同一名额")
+	t.Log("双线路在线从 10 调到 20，分别拒绝第 11 和 21 条连接，关闭后可补位，19 TCP 加 1 UDP 也会满额")
 }

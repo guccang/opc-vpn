@@ -9,9 +9,6 @@ import (
 	"time"
 )
 
-// 每个共享授权的两条线路共用此上限，普通授权保持原有行为。
-const sharedLimit = 10
-
 type traffic struct {
 	Up   int64 `json:"up"`
 	Down int64 `json:"down"`
@@ -25,7 +22,7 @@ type delta struct {
 
 type account struct {
 	delta
-	shared                            bool
+	limit                             int
 	sessions                          map[*binding]struct{}
 	enabled                           bool
 	cap, used, until, reset, reserved int64
@@ -61,9 +58,9 @@ func (l *ledger) connect(user string, closed *atomic.Bool) *binding {
 	if a == nil || closed.Load() || a.left(now) <= 0 {
 		return nil
 	}
-	b := &binding{ledger: l, a: a, closed: closed, shared: a.shared}
-	if a.shared {
-		if a.liveCount() >= sharedLimit {
+	b := &binding{ledger: l, a: a, closed: closed, shared: a.limit > 0}
+	if b.shared {
+		if a.liveCount() >= a.limit {
 			return nil
 		}
 		if a.sessions == nil {
@@ -99,7 +96,7 @@ func (l *ledger) sharedCounts() map[int64]int {
 	defer l.mu.Unlock()
 	counts := make(map[int64]int)
 	for id, a := range l.accounts {
-		if a.enabled && a.shared {
+		if a.enabled && a.limit > 0 {
 			counts[id] = a.liveCount()
 		}
 	}
@@ -241,7 +238,8 @@ func (l *ledger) publish(plans []rowPlan, paid map[int64]delta) {
 			}
 		}
 		a.enabled = p.State == "active"
-		a.shared = p.shared
+		// 在线改限只影响后续准入，保留同组全部在途会话和流量。降额后等占用降至上限以下再放行。
+		a.limit = p.ConnectionLimit
 		a.cap = p.Cap
 		a.used = p.Up + p.Down
 		a.until = p.Until

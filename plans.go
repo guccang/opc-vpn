@@ -11,6 +11,11 @@ import (
 
 var china = time.FixedZone("UTC+8", 8*3600)
 
+// 升级不改变已有共享组的上限。新建组和管理页面使用同一套默认值与校验范围。
+const legacySharedLimit = 10
+const defaultSharedLimit = 20
+const maxSharedLimit = 1000
+
 const daySeconds int64 = 86400
 const latestTime int64 = 4102444800
 const maxCap int64 = 1000000 * 1000000000
@@ -25,6 +30,7 @@ type terms struct {
 
 type plan struct {
 	terms
+	ConnectionLimit int `json:"-"`
 	traffic
 	Activated int64  `json:"activated"`
 	NextReset int64  `json:"nextReset"`
@@ -49,7 +55,10 @@ func (e policyError) Error() string { return string(e) }
 
 // 独立的授权表避免修改旧的订阅令牌、凭据和邀请。旧用户不追溯流量。
 func migratePlans(db *sql.DB) {
-	_, err := db.Exec(`
+	t, err := db.Begin()
+	must(err)
+	defer t.Rollback()
+	_, err = t.Exec(`
  CREATE TABLE IF NOT EXISTS plans(
  uid INTEGER PRIMARY KEY, days INTEGER NOT NULL DEFAULT 0, starts INTEGER NOT NULL DEFAULT 0,
  until_at INTEGER NOT NULL DEFAULT 0, cap INTEGER NOT NULL DEFAULT 0, cycle TEXT NOT NULL DEFAULT 'none',
@@ -64,6 +73,33 @@ func migratePlans(db *sql.DB) {
  ('兑换订阅','安卓扫码导入','客户端直接导入','领取节点码','离线下载')),created) ELSE 0 END,
  CASE WHEN disabled THEN 'disabled' WHEN used>0 THEN 'active' ELSE 'pending' END FROM guest;`)
 	must(err)
+	// 在同一事务里增加并发字段并给升级前的共享组补上原上限。普通授权保留零值。
+	var exists bool
+	must(t.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('plans') WHERE name='connection_limit')").Scan(&exists))
+	if !exists {
+		_, err = t.Exec("ALTER TABLE plans ADD COLUMN connection_limit INTEGER NOT NULL DEFAULT 0")
+		must(err)
+	}
+	_, err = t.Exec("UPDATE plans SET connection_limit=? WHERE connection_limit=0 AND uid IN (SELECT id FROM guest WHERE quota=0)", legacySharedLimit)
+	must(err)
+	must(t.Commit())
+}
+
+// 旧版表单不传并发字段时保留已存的上限，禁止把普通授权改为共享或以零解除限制。
+func groupLimit(shared bool, current int, requested *int) (int, error) {
+	if !shared {
+		if requested != nil {
+			return 0, policyError("只有共享授权可设置并发连接上限")
+		}
+		return 0, nil
+	}
+	if requested != nil {
+		current = *requested
+	}
+	if current < 1 || current > maxSharedLimit {
+		return 0, policyError(fmt.Sprintf("并发连接上限须为 1 到 %d 的整数", maxSharedLimit))
+	}
+	return current, nil
 }
 
 // 将固定日期与相对天数归一化。已激活用户变更期限应使用绝对时间或续期。
@@ -145,6 +181,10 @@ func (p *rowPlan) edit(in input, now int64) (string, error) {
 		if in.Policy == nil {
 			return "", policyError("授权参数不完整")
 		}
+		limit, err := groupLimit(p.shared, p.ConnectionLimit, in.ConnectionLimit)
+		if err != nil {
+			return "", err
+		}
 		v := *in.Policy
 		if err := v.validate(p.Activated, now, false); err != nil {
 			return "", err
@@ -153,6 +193,11 @@ func (p *rowPlan) edit(in input, now int64) (string, error) {
 			p.NextReset = 0
 		}
 		p.terms = v
+		if limit != p.ConnectionLimit {
+			kind := fmt.Sprintf("调整并发上限 %d → %d 条", p.ConnectionLimit, limit)
+			p.ConnectionLimit = limit
+			return kind, nil
+		}
 		return "调整授权", nil
 	case "renew":
 		if in.Amount < 1 || in.Amount > 3650 {
@@ -193,11 +238,11 @@ func (p *rowPlan) edit(in input, now int64) (string, error) {
 	}
 }
 
-const planColumns = "p.days,p.starts,p.until_at,p.cap,p.cycle,p.activated,p.next_reset,p.up,p.down,p.last_seen,p.paused,p.state,p.revision"
+const planColumns = "p.days,p.starts,p.until_at,p.cap,p.cycle,p.activated,p.next_reset,p.up,p.down,p.last_seen,p.paused,p.state,p.revision,p.connection_limit"
 
 // 列表、结算和查询使用同一列顺序。
 func (p *plan) fields() []any {
-	return []any{&p.Days, &p.Starts, &p.Until, &p.Cap, &p.Reset, &p.Activated, &p.NextReset, &p.Up, &p.Down, &p.Last, &p.Paused, &p.State, &p.Revision}
+	return []any{&p.Days, &p.Starts, &p.Until, &p.Cap, &p.Reset, &p.Activated, &p.NextReset, &p.Up, &p.Down, &p.Last, &p.Paused, &p.State, &p.Revision, &p.ConnectionLimit}
 }
 
 // 在事务中读取授权快照，不持有游标执行更新。
@@ -220,8 +265,8 @@ func loadPlans(t *sql.Tx) ([]rowPlan, error) {
 
 // 保存本期汇总以及按日历史。重置本期不删除历史。
 func (p rowPlan) save(t *sql.Tx, d delta) error {
-	_, err := t.Exec(`UPDATE plans SET days=?,starts=?,until_at=?,cap=?,cycle=?,activated=?,next_reset=?,up=?,down=?,last_seen=?,paused=?,state=?,revision=? WHERE uid=?`,
-		p.Days, p.Starts, p.Until, p.Cap, p.Reset, p.Activated, p.NextReset, p.Up, p.Down, p.Last, p.Paused, p.State, p.Revision, p.id)
+	_, err := t.Exec(`UPDATE plans SET days=?,starts=?,until_at=?,cap=?,cycle=?,activated=?,next_reset=?,up=?,down=?,last_seen=?,paused=?,state=?,revision=?,connection_limit=? WHERE uid=?`,
+		p.Days, p.Starts, p.Until, p.Cap, p.Reset, p.Activated, p.NextReset, p.Up, p.Down, p.Last, p.Paused, p.State, p.Revision, p.ConnectionLimit, p.id)
 	if err != nil {
 		return err
 	}

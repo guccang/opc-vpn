@@ -3,7 +3,13 @@
 import { ref } from "vue";
 import { cycles, GB, localInput, stamp, type Terms } from "./plans";
 const policy = defineModel<Terms>({ required: true });
-const props = defineProps<{ activated?: number }>();
+// 与期限、流量分开传递，普通授权始终隐藏并发设置。
+const connectionLimit = defineModel<number>("connectionLimit");
+const props = defineProps<{
+  activated?: number;
+  shared: boolean;
+  maxLimit: number;
+}>();
 const dated = ref(Boolean(policy.value.starts));
 const lengths = [1, 7, 30, 90];
 const sizes = [1, 10, 50, 100];
@@ -47,6 +53,24 @@ function changeSize() {
 </script>
 <template>
   <div class="plan-fields">
+    <div v-if="shared" class="slot-guide">
+      <div class="slot-row">
+        <label for="connection-limit">并发连接上限（条）</label>
+        <input
+          id="connection-limit"
+          v-model.number="connectionLimit"
+          type="number"
+          inputmode="numeric"
+          min="1"
+          :max="maxLimit"
+          step="1"
+          required
+        />
+      </div>
+      <p>
+        可填 1 至 {{ maxLimit }}。全组所有线路合计，领取不占名额。一个玩家可占多条，满额时拒绝新连接。
+      </p>
+    </div>
     <div class="pair">
       <div>
         <label for="startType">起算方式</label>

@@ -59,6 +59,7 @@ type event struct {
 	At     int64  `json:"at"`
 }
 type input struct {
+	ConnectionLimit                             *int
 	Shared                                      bool
 	Policy                                      *terms
 	Action                                      string
