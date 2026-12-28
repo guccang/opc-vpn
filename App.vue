@@ -875,6 +875,10 @@ const labels: Record<string, string> = {
       <PlanManager
         v-if="modal === 'manage'"
         :key="target.plan.revision"
+        :id="target.id"
+        :platform="target.platform"
+        :request="api"
+        @copy="copy"
         :name="target.name"
         :plan="target.plan"
         :connections="target.connections"
@@ -1061,7 +1065,7 @@ const labels: Record<string, string> = {
                     : result.directURL
                       ? "直扫和网页共用兑换次数。"
                       : ""
-              }}链接仅在此处显示，关闭前请保存。
+              }}临时邀请请在关闭前保存。领取后，可在「管理 → 查看订阅」复制长期订阅。
             </p>
           </template>
         </template>

@@ -13,8 +13,10 @@ import {
   History,
   X,
   Activity,
+  QrCode,
 } from "@lucide/vue";
 import PlanFields from "./PlanFields.vue";
+import SubscriptionPanel from "./SubscriptionPanel.vue";
 import {
   at,
   bytes,
@@ -27,6 +29,9 @@ import {
   type Usage,
 } from "./plans";
 const props = defineProps<{
+  id: number;
+  platform: string;
+  request: (path: string, data: Record<string, unknown>) => Promise<any>;
   name: string;
   limit: number;
   maxLimit: number;
@@ -39,6 +44,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
   close: [];
+  copy: [value: string];
   send: [data: Record<string, unknown>];
   other: [op: string];
   resetError: [];
@@ -122,6 +128,15 @@ function submit() {
         @click="section('overview')"
       >
         <Activity />用量概览
+      </button>
+      <button
+        type="button"
+        v-if="plan.state !== 'disabled'"
+        :disabled="busy"
+        :class="{ chosen: tab === 'subscriptions' }"
+        @click="section('subscriptions')"
+      >
+        <QrCode />查看订阅
       </button>
       <button
         type="button"
@@ -307,6 +322,12 @@ function submit() {
           </div>
         </template>
       </template>
+    </template>
+    <template v-else-if="tab === 'subscriptions'">
+      <p v-if="plan.state === 'pending'" class="minor">
+        尚未领取，请先使用邀请完成首次领取，之后即可在这里查看长期订阅。
+      </p>
+      <SubscriptionPanel v-else :id="id" :platform="platform" :request="request" @copy="emit('copy', $event)" />
     </template>
     <template v-else-if="tab === 'edit'">
       <PlanFields

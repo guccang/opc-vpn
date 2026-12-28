@@ -1258,3 +1258,87 @@ progress::-moz-progress-bar {
     font-size: 12px;
   }
 }
+
+/* 订阅按客户端选择，手机优先保留二维码与操作按钮的可读性。 */
+.subscriptions {
+  margin-top: 18px;
+  min-width: 0;
+}
+.sub-header, .sub-header strong, .sub-caption a {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.sub-header {
+  justify-content: space-between;
+  min-height: 36px;
+  gap: 12px;
+}
+.sub-header label {
+  margin: 0;
+  white-space: nowrap;
+}
+.sub-header select {
+  flex: 1;
+}
+.subscriptions select {
+  height: 38px;
+  font-size: 14px;
+  padding-inline: 9px;
+}
+.sub-header button, .sub-header strong {
+  font-size: 14px;
+}
+.sub-header button {
+  flex: none;
+  gap: 3px;
+}
+.dialog .sub-note {
+  padding: 9px 12px;
+  background: var(--tint);
+  color: var(--green);
+  font-size: 13px;
+  border-radius: 9px;
+}
+.sub-label {
+  margin-top: 13px;
+}
+.sub-qr {
+  width: min(212px, 100%);
+  margin: 12px auto 7px;
+}
+.sub-qr img {
+  image-rendering: pixelated;
+}
+.sub-caption, .sub-caption a {
+  font-size: 13px;
+  text-align: center;
+  justify-content: center;
+  text-decoration: none;
+  color: var(--green);
+}
+.sub-url {
+  font-size: 13px;
+  margin: 12px 0;
+}
+.sub-actions {
+  margin-top: 0;
+  gap: 7px;
+}
+.sub-actions > * {
+  padding-inline: 4px;
+  font-size: 13px;
+  gap: 4px;
+}
+@media (max-width: 540px) {
+  .sub-header { gap: 6px; }
+  .sub-actions svg { display: none; }
+  .sub-header select, .subscriptions select { font-size: 13px; padding-inline: 4px; }
+  .plan-sections button { padding-inline: 1px; }
+}
+@media (max-width: 356px) {
+  .plan-sections { display: grid; grid-template-columns: 1fr 1fr; }
+  .sub-header { flex-wrap: wrap; }
+  .sub-header select { flex-basis: 130px; }
+  .sub-actions > * { font-size: 12px; }
+}

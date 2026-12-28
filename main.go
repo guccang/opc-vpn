@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	stdcipher "crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -27,6 +28,7 @@ import (
 )
 
 type hub struct {
+	vault         stdcipher.AEAD
 	db            *sql.DB
 	origin, admin string
 	mu            sync.Mutex
@@ -59,6 +61,7 @@ type event struct {
 	At     int64  `json:"at"`
 }
 type input struct {
+	SubscriptionID                              int64
 	ConnectionLimit                             *int
 	Shared                                      bool
 	Policy                                      *terms
@@ -69,7 +72,7 @@ type input struct {
 	ID                                          int64
 }
 
-// 数据库仅保存令牌摘要，订阅密钥与管理员凭据隔离。
+// 邀请只存摘要。长期订阅使用摘要校验，并单独加密保存供管理员再次查看。
 func openHub(path, origin, admin string) *hub {
 	db, err := sql.Open("sqlite", path)
 	must(err)
@@ -90,7 +93,7 @@ func openHub(path, origin, admin string) *hub {
  `)
 	must(err)
 	migratePlans(db)
-	return &hub{db: db, origin: origin, admin: admin, sessions: map[string]int64{}, tries: map[string]int{}}
+	return &hub{vault: openSubscriptionStore(db, path), db: db, origin: origin, admin: admin, sessions: map[string]int64{}, tries: map[string]int{}}
 }
 
 // 启动或事务异常交给上层统一处理，不向访问者返回内部细节。
@@ -228,6 +231,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.manage(w, in)
 	case "/api/connections":
 		send(w, 200, h.meters.sharedCounts())
+	case "/api/subscriptions":
+		h.subscriptions(w, in)
 	case "/api/history":
 		h.history(w, in.ID)
 	case "/api/create":

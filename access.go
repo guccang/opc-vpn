@@ -304,7 +304,7 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 			return
 		}
 	}
-	token := rand.Text() + rand.Text()
+	var token string
 	result, err := t.Exec("UPDATE guest SET used=used+1 WHERE id=? AND (quota=0 OR used<quota) AND expires>unixepoch() AND disabled=0 AND revoked=0", id)
 	must(err)
 	if n, _ := result.RowsAffected(); n != 1 {
@@ -323,8 +323,11 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 	// 临时直连中仅为可独立更新的代理集分配长期订阅。
 	persistent := direct == "" || direct == "scan" && usesProvider(in.Platform)
 	if persistent {
-		_, err = t.Exec("INSERT INTO grant_token VALUES(?,?,?)", digest(token), id, in.Platform)
-		must(err)
+		if h.vault == nil {
+			fail(w, 503, "订阅签发暂不可用，请联系管理员")
+			return
+		}
+		token = h.issueGrant(t, id, in.Platform, kind)
 	}
 	record(t, id, kind, in.Platform)
 	err = h.commitPlans(t, time.Now().Unix(), false, nil, id)
