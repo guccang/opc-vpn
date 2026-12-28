@@ -46,8 +46,13 @@ func TestAndroidDirect(t *testing.T) {
 		if res.WebQR != qrData(res.URL) {
 			t.Fatal("网页码异常")
 		}
-		if (platform == "android" || platform == "auto") && pin == "" {
-			if res.DirectURL != base+path || res.QR != qrData(base+path) {
+		if pin == "" {
+			want := platform
+			if want == "auto" {
+				want = meta
+			}
+			correct := base + importPath(token, want)
+			if res.DirectURL != correct || res.QR != delivery(want, correct)["qr"] {
 				t.Fatal("二维码未编码直扫地址")
 			}
 		} else if res.DirectURL != "" || res.QR != res.WebQR {

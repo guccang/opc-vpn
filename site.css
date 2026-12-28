@@ -759,3 +759,91 @@ aside {
     color: #ff9999 !important;
   }
 }
+/* 设备和应用分级显示，窄屏保留完整的客户端名称。 */
+.client-dialog {
+  width: min(524px, 100%);
+  padding: 23px 26px;
+}
+.devices {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 7px;
+}
+.devices button,
+.app-choices button {
+  min-width: 0;
+  padding: 8px 4px;
+  font-size: 13px;
+  gap: 6px;
+}
+.devices button svg {
+  width: 16px;
+}
+.app-choices,
+.format-select,
+.fixed-client {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 10px;
+}
+.app-choices button {
+  flex: 1;
+}
+.fixed-client {
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--tint);
+  color: var(--green);
+}
+.format-select label {
+  margin: 0;
+  white-space: nowrap;
+}
+.format-select select {
+  height: 38px;
+  font-size: 14px;
+}
+.dialog .client-summary,
+.paper .client-summary {
+  font-size: 13px;
+  color: var(--green);
+  margin-top: 6px;
+}
+.client-dialog .actions {
+  margin-top: 13px;
+}
+.client-dialog .quick-actions {
+  margin-top: 8px;
+}
+.quick-actions a {
+  padding-inline: 4px;
+  flex: 1.4;
+}
+.node-cards {
+  margin: 18px 0;
+}
+.node-cards .warning {
+  color: #84440c;
+}
+.client-dialog .full.link {
+  margin-top: 6px;
+}
+@media (max-width: 540px) {
+  .client-dialog {
+    padding: 18px;
+  }
+  .devices button {
+    flex-direction: column;
+    gap: 3px;
+  }
+  .quick-actions a {
+    font-size: 12px;
+  }
+  .node-cards .actions {
+    gap: 5px;
+  }
+  .app-choices button {
+    font-size: 12px;
+  }
+}

@@ -187,12 +187,18 @@ func (e *service) profile(client, mode, uid, key string, download bool, refreshU
 		nodes = append(nodes, obj{"name": "SS2022", "type": "ss", "server": e.host, "port": 8389, "cipher": cipher, "password": psk, "udp": true})
 		links = append(links, "ss://"+cipher+":"+url.QueryEscape(psk)+"@"+e.host+":8389#SS2022")
 	}
-	if client == "ios" {
+	if client == rocket || client == ng || client == generic {
 		content := strings.Join(links, "\n")
-		if !download {
+		if !download && client != generic {
 			content = base64.StdEncoding.EncodeToString([]byte(content))
 		}
 		return content, "NodeHub.txt"
+	}
+	// Stash 以 sni 指定 Reality 服务名，Vision 默认使用 XUDP。
+	if client == stash && mode != "ss" {
+		nodes[0]["sni"] = sni
+		delete(nodes[0], "servername")
+		delete(nodes[0], "packet-encoding")
 	}
 	// YAML 支持行内 JSON 语法；逐行输出便于人工核对。
 	var b strings.Builder
@@ -212,5 +218,9 @@ func (e *service) profile(client, mode, uid, key string, download bool, refreshU
 		fmt.Fprintf(&b, "proxy-groups:\n  - name: 线路选择\n    type: select\n    proxies: [自动切换, %s, DIRECT]\n  - name: 自动切换\n    type: fallback\n    proxies: [%s]\n    url: https://www.gstatic.com/generate_204\n    interval: 60\n    timeout: 5000\n    lazy: false\n", strings.Join(names, ", "), strings.Join(names, ", "))
 	}
 	fmt.Fprintf(&b, "rules:\n  - IP-CIDR,%s/32,DIRECT,no-resolve\n  - DOMAIN,localhost,DIRECT\n  - DOMAIN-SUFFIX,local,DIRECT\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve\n  - IP-CIDR6,::1/128,DIRECT,no-resolve\n  - IP-CIDR6,fc00::/7,DIRECT,no-resolve\n  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n  - DOMAIN-SUFFIX,cn,DIRECT\n  - GEOSITE,cn,DIRECT\n  - GEOIP,CN,DIRECT,no-resolve\n  - MATCH,线路选择\n", e.host)
-	return b.String(), "NodeHub.yaml"
+	output := b.String()
+	if client == stash {
+		output = strings.ReplaceAll(output, "  - GEOSITE,cn,DIRECT\n", "")
+	}
+	return output, "NodeHub.yaml"
 }

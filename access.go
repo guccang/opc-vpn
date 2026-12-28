@@ -13,7 +13,6 @@ import (
 	"time"
 )
 
-var platforms = map[string]bool{"auto": true, "windows": true, "android": true, "mac": true, "ios": true}
 var codePattern = regexp.MustCompile("^[0-9]{6}$")
 
 // 口令与邀请令牌关联，令牌本身不写入数据库。
@@ -39,9 +38,9 @@ func qrData(url string) string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(img)
 }
 
-// 只有未设置提取码的安卓和自动识别邀请可以被 Clash Meta 直接读取。
+// 设置提取码的邀请仅允许网页验证。
 func allowDirect(platform, pin string) bool {
-	return pin == "" && (platform == "android" || platform == "auto")
+	return pin == "" && platforms[platform]
 }
 
 // 直扫和网页共用同一份邀请的次数、过期时间和撤销状态。
@@ -49,11 +48,7 @@ func (h *hub) invitation(w http.ResponseWriter, token, platform, pin string, exp
 	page := h.origin + "/s/#" + token
 	out := obj{"url": page, "webQR": qrData(page), "expires": expires}
 	out["qr"] = out["webQR"]
-	if allowDirect(platform, pin) {
-		url := h.origin + "/import/" + token + ".yaml"
-		out["directURL"] = url
-		out["qr"] = qrData(url)
-	}
+	h.directOptions(out, token, platform, pin)
 	send(w, 200, out)
 }
 
@@ -66,7 +61,7 @@ func valid(in input) bool {
 func (h *hub) list(w http.ResponseWriter) {
 	guests := []guest{}
 	events := []event{}
-	rows, err := h.db.Query("SELECT id,name,platform,mode,expires,quota,used,disabled,revoked,created,pin='' AND platform IN ('auto','android') FROM guest ORDER BY id DESC")
+	rows, err := h.db.Query("SELECT id,name,platform,mode,expires,quota,used,disabled,revoked,created,pin='' FROM guest ORDER BY id DESC")
 	must(err)
 	defer rows.Close()
 	for rows.Next() {
@@ -203,30 +198,33 @@ func (h *hub) resendScan(w http.ResponseWriter, id int64) {
 	token := rand.Text() + rand.Text()
 	_, err = t.Exec("INSERT INTO scan_alias(token,invitation) VALUES(?,?) ON CONFLICT(invitation) DO UPDATE SET token=excluded.token", digest(token), original)
 	must(err)
-	record(t, id, "补发直扫码", "android")
+	record(t, id, "补发导入码", platform)
 	must(t.Commit())
-	url := h.origin + "/import/" + token + ".yaml"
-	send(w, 200, obj{"directURL": url, "qr": qrData(url), "expires": exp, "remaining": remaining})
+	out := obj{"expires": exp, "remaining": remaining}
+	h.directOptions(out, token, platform, pin)
+	send(w, 200, out)
 }
 
 // 直扫地址仅接受完整路径，忽略预取、预览与探测请求，避免误扣次数。
 func (h *hub) direct(w http.ResponseWriter, r *http.Request) {
-	raw := strings.TrimPrefix(r.URL.Path, "/import/")
-	token, ok := strings.CutSuffix(raw, ".yaml")
-	if !ok || token == "" || strings.Contains(token, "/") {
+	client, token, ok := parseImport(r.URL.Path)
+	if !ok {
 		http.NotFound(w, r)
 		return
 	}
 	purpose := strings.ToLower(r.Header.Get("Purpose") + " " + r.Header.Get("Sec-Purpose") + " " + r.Header.Get("X-Purpose"))
 	if strings.Contains(purpose, "prefetch") || strings.Contains(purpose, "preview") || r.Header.Get("Sec-Fetch-Dest") == "document" || strings.Contains(r.Header.Get("Accept"), "text/html") {
-		http.Error(w, "请使用 Clash Meta 的「从二维码导入」扫描此二维码。", http.StatusBadRequest)
+		http.Error(w, "请将此地址导入对应的代理客户端。", http.StatusBadRequest)
 		return
 	}
 	mode := "scan"
 	if r.URL.Query().Get("offline") == "1" {
 		mode = "offline"
 	}
-	h.claim(w, input{Token: token, Platform: "android"}, r.Method == http.MethodGet, mode)
+	if client == generic && r.URL.Query().Get("cards") == "1" {
+		mode = "cards"
+	}
+	h.claim(w, input{Token: token, Platform: client}, r.Method == http.MethodGet, mode)
 }
 
 // 网页和直扫共用原子兑换事务；HEAD 只验证可用性。
@@ -254,8 +252,8 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 	}
 	must(err)
 	if direct != "" {
-		if !allowDirect(platform, pin) {
-			fail(w, 403, "此邀请需从网页领取")
+		if !allowDirect(platform, pin) || (platform != "auto" && platform != in.Platform) {
+			fail(w, 403, "请检查指定客户端或使用网页领取")
 			return
 		}
 		if !redeem {
@@ -291,11 +289,16 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 	}
 	kind := "兑换订阅"
 	if direct == "scan" {
-		kind = "安卓扫码导入"
+		kind = "客户端直接导入"
 	}
 	if direct == "offline" {
 		kind = "离线下载"
-	} else {
+	} else if direct == "cards" {
+		kind = "领取节点码"
+	}
+	// 临时直连中仅为可独立更新的代理集分配长期订阅。
+	persistent := direct == "" || direct == "scan" && usesProvider(in.Platform)
+	if persistent {
 		_, err = t.Exec("INSERT INTO grant_token VALUES(?,?,?)", digest(token), id, in.Platform)
 		must(err)
 	}
@@ -303,16 +306,26 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 	must(h.finish(t, used == 0))
 	url := h.origin + "/sub/" + token
 	if direct != "" {
-		if direct == "offline" {
+		if !persistent {
 			url = ""
 		}
-		data, _ := h.engine.profile("android", mode, uid, psk, false, url)
+		data, name := h.engine.profile(in.Platform, mode, uid, psk, direct != "scan", url)
+		if direct == "cards" {
+			send(w, 200, obj{"nodes": nodeCards(data)})
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.Header().Set("Content-Disposition", "attachment; filename=NodeHub.yaml")
+		w.Header().Set("Content-Disposition", "attachment; filename="+name)
 		_, _ = w.Write([]byte(data))
 		return
 	}
-	send(w, 200, obj{"url": url, "qr": qrData(url), "expires": 0})
+	out := delivery(in.Platform, url)
+	out["expires"] = 0
+	if in.Platform == generic {
+		data, _ := h.engine.profile(generic, mode, uid, psk, true, "")
+		out["nodes"] = nodeCards(data)
+	}
+	send(w, 200, out)
 }
 
 // 订阅可以反复刷新，不消耗邀请次数，禁用立即生效。

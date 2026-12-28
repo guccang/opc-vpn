@@ -1,5 +1,15 @@
 <!-- 访客只看到领取流程，管理员可以分别管理邀请和长期授权。 -->
 <script setup lang="ts">
+import {
+  clients,
+  detect,
+  directHint,
+  fileType,
+  guide,
+  linkGuide,
+} from "./clients";
+import ClientPicker from "./ClientPicker.vue";
+import NodeCards from "./NodeCards.vue";
 import { ref, reactive, computed, onMounted } from "vue";
 import {
   Network,
@@ -8,7 +18,6 @@ import {
   Copy,
   X,
   LogOut,
-  Check,
   Clock3,
   Link2,
   RefreshCw,
@@ -20,7 +29,6 @@ import {
   ArrowRight,
   ArrowUpRight,
   QrCode,
-  Laptop,
   Smartphone,
   LockKeyhole,
   Eye,
@@ -34,13 +42,10 @@ const scan = ref(false);
 // 在同一个标签页内打开另一条分享时重新检查令牌。
 if (visitor) window.addEventListener("hashchange", () => location.reload());
 let token = location.hash.slice(1);
-const clients: Record<string, string> = {
-  auto: "自动识别",
-  windows: "Windows · Clash Verge",
-  android: "Android · Clash Meta",
-  mac: "macOS · Clash Verge",
-  ios: "iOS · Shadowrocket",
-};
+const format = ref("android");
+const cards = ref<any[]>([]);
+const current = computed(() => result.value.formats?.[format.value]);
+const title = computed(() => clients[format.value]?.split(" · ")[1] || "通用");
 const modes: Record<string, string> = {
   both: "双节点",
   reality: "Reality",
@@ -70,31 +75,43 @@ const form = reactive({
   mode: "both",
   code: "",
 });
-// 弹窗中的地址、二维码、下载和分享文案始终对应选中的方式。
+// 复制、扫码与下载均指向当前选择的格式。
 const shareURL = computed(() =>
-  scan.value ? result.value.directURL : result.value.url,
+  scan.value ? current.value.url : result.value.url,
 );
 const shareQR = computed(() =>
-  scan.value ? result.value.qr : (result.value.webQR ?? result.value.qr),
+  scan.value ? current.value.qr : result.value.webQR,
 );
 const shareText = computed(() => {
-  const until = date(result.value.expires);
-  if (scan.value)
-    return (
-      "请在 " +
-      until +
-      " 前用 Clash Meta「配置 → ＋ → 从二维码导入」扫码并保存，或用「从 URL 导入」粘贴下方地址。若遇 EOF，请暂停原代理再保存。\n" +
-      shareURL.value
-    );
+  const until = new Date(result.value.expires * 1000).toLocaleString("zh-CN", {
+    timeZoneName: "short",
+    hour12: false,
+  });
+  const how = scan.value
+    ? linkGuide[format.value] +
+      "。请在到期前完成首次导入，临时链接过期后无法再次拉取。"
+    : "请用浏览器打开链接领取个人订阅。" +
+      (form.code ? "提取码将单独发送。" : "");
   return (
-    "请在 " +
+    "NodeHub · " +
+    (scan.value ? clients[format.value] : "网页领取") +
+    "\n" +
+    how +
+    "\n有效期至 " +
     until +
-    " 前用浏览器打开链接领取个人订阅。" +
-    (form.code ? "提取码将单独发送。" : "") +
     "\n" +
     shareURL.value
   );
 });
+// 切换邀请时清空上一份凭据，自动识别默认保留安卓直扫。
+function showInvite(data: any) {
+  result.value = data;
+  format.value = form.platform === "auto" ? "android" : form.platform;
+  scan.value = Boolean(data.formats?.[format.value]);
+  cards.value = [];
+  downloaded.value = false;
+  modal.value = "result";
+}
 let offset = 0,
   toastTimer: any;
 const now = ref(Date.now() / 1000);
@@ -140,18 +157,6 @@ async function refresh() {
   guests.value = data.guests;
   events.value = data.events;
   page.value = "admin";
-}
-// 判断默认客户端，用户可在自动模式下手动更换。
-function detect() {
-  const ua = navigator.userAgent;
-  return /Android/i.test(ua)
-    ? "android"
-    : /iPhone|iPad/i.test(ua) ||
-        (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
-      ? "ios"
-      : /Mac/i.test(ua)
-        ? "mac"
-        : "windows";
 }
 // 不在预览阶段自动兑换。
 onMounted(async () => {
@@ -252,6 +257,7 @@ function close() {
     modal.value = "";
     error.value = "";
     result.value = {};
+    cards.value = [];
     form.code = "";
   }
 }
@@ -267,10 +273,7 @@ function submit() {
     const action = modal.value;
     const data = await api(action, { ...form, id: target.value?.id });
     if (data.url) {
-      result.value = data;
-      scan.value = Boolean(data.directURL);
-      downloaded.value = false;
-      modal.value = "result";
+      showInvite(data);
     } else {
       modal.value = "";
       notice("已更新授权");
@@ -288,10 +291,7 @@ function resend(g: any) {
       code: "",
       platform: g.platform,
     });
-    scan.value = true;
-    downloaded.value = false;
-    result.value = data;
-    modal.value = "result";
+    showInvite(data);
     await refresh();
   });
 }
@@ -324,12 +324,16 @@ async function copy(s: string) {
     notice("请长按链接手动复制");
   }
 }
-const install = computed(
-  () =>
-    "clash://install-config?url=" +
-    encodeURIComponent(result.value.url) +
-    "&name=NodeHub",
-);
+// 只有管理员明确点击才消耗一次邀请，标准节点码不会随邀请过期。
+function revealNodes() {
+  run(async () => {
+    const r = await fetch(current.value.url + "?cards=1");
+    const data = await r.json();
+    if (!r.ok) throw Error(data.error || "节点领取失败");
+    cards.value = data.nodes;
+    await refresh();
+  });
+}
 // 单次手动下载与客户端订阅刷新分开计数。
 async function downloadFile(offline = false) {
   if (downloaded.value || busy.value) return;
@@ -337,7 +341,7 @@ async function downloadFile(offline = false) {
   try {
     const r = await fetch(
       offline
-        ? result.value.directURL + "?offline=1"
+        ? current.value.url + "?offline=1"
         : result.value.url + "?download=1",
     );
     if (!r.ok) {
@@ -346,7 +350,9 @@ async function downloadFile(offline = false) {
     }
     const a = document.createElement("a");
     a.href = URL.createObjectURL(await r.blob());
-    a.download = client.value === "ios" ? "NodeHub.txt" : "NodeHub.yaml";
+    a.download =
+      "NodeHub." +
+      fileType(offline ? format.value : client.value).toLowerCase();
     a.click();
     downloaded.value = true;
     if (offline) await refresh();
@@ -449,21 +455,11 @@ const labels: Record<string, string> = {
           <div class="hint">
             <Clock3 />邀请剩余时间 <b>{{ left(info.expires) }}</b>
           </div>
-          <label>选择使用设备</label>
-          <div class="options">
-            <button
-              type="button"
-              v-for="c in info.platform === 'auto'
-                ? ['windows', 'android', 'mac', 'ios']
-                : [info.platform]"
-              :key="c"
-              :class="{ chosen: client === c }"
-              @click="client = c"
-            >
-              <component
-                :is="['android', 'ios'].includes(c) ? Smartphone : Laptop"
-              />{{ clients[c] }}<Check v-if="client === c" />
-            </button>
+          <template v-if="info.platform === 'auto'"
+            ><label>设备与客户端</label><ClientPicker v-model="client"
+          /></template>
+          <div class="fixed-client" v-else>
+            <Smartphone />{{ clients[client] }}
           </div>
           <template v-if="info.protected"
             ><label>六位提取码</label
@@ -485,7 +481,11 @@ const labels: Record<string, string> = {
         <template v-if="page === 'done'">
           <h2>订阅已就绪</h2>
           <p>{{ clients[client] }} · 仅供本人使用</p>
-          <div class="qr"><img :src="result.qr" alt="个人订阅二维码" /></div>
+          <div class="qr share-qr" v-if="!result.nodes">
+            <img :src="result.qr" alt="个人订阅二维码" />
+          </div>
+          <NodeCards v-else :nodes="result.nodes" @copy="copy" />
+          <label v-if="result.nodes">个人订阅</label>
           <div class="field">
             <input
               readonly
@@ -502,7 +502,7 @@ const labels: Record<string, string> = {
           <button class="primary full" @click="copy(result.url)">
             <Copy />复制个人订阅地址
           </button>
-          <a class="btn full" v-if="client !== 'ios'" :href="install"
+          <a class="btn full" v-if="result.install" :href="result.install"
             >尝试一键导入 <ArrowUpRight
           /></a>
           <button
@@ -513,7 +513,7 @@ const labels: Record<string, string> = {
             <Download />{{
               downloaded
                 ? "已下载配置"
-                : client === "ios"
+                : fileType(client) === "TXT"
                   ? "下载节点链接 TXT（一次）"
                   : "下载 YAML 配置（一次）"
             }}
@@ -522,9 +522,7 @@ const labels: Record<string, string> = {
             {{
               client === "android"
                 ? "Clash Meta → 配置 → ＋ → 从 URL 导入。"
-                : client === "ios"
-                  ? "Shadowrocket → ＋ → 类型选择 Subscribe，粘贴地址。"
-                  : "Clash Verge → 订阅 → 粘贴地址 → 导入。"
+                : guide[client] + "。"
             }}请在离开前保存订阅地址。分享过期后仍可更新，管理员停用或重置授权后失效。
           </p>
         </template>
@@ -637,9 +635,9 @@ const labels: Record<string, string> = {
                         class="link"
                         :disabled="busy"
                         @click="resend(g)"
-                        title="沿用剩余次数，替换上次补发的直扫码"
+                        title="沿用剩余次数，替换上次补发的导入码"
                       >
-                        补发直扫码
+                        补发导入码
                       </button>
                       <button
                         v-if="!g.revoked && g.expires > now"
@@ -698,6 +696,7 @@ const labels: Record<string, string> = {
     <div v-if="modal" class="shade">
       <form
         class="dialog"
+        :class="{ 'client-dialog': modal === 'create' || modal === 'result' }"
         @submit.prevent="submit"
         role="dialog"
         aria-modal="true"
@@ -708,22 +707,24 @@ const labels: Record<string, string> = {
             <X />
           </button>
         </div>
-        <template v-if="modal === 'result'">
+        <template v-if="modal === 'result' && cards.length">
+          <h3>{{ form.name }} · 独立节点码</h3>
+          <NodeCards :nodes="cards" @copy="copy" />
+          <button type="button" class="btn full" @click="close">完成</button>
+        </template>
+        <template v-else-if="modal === 'result'">
           <p>
             发给 {{ form.name }} · 剩余 {{ left(result.expires) }} ·
             {{ form.quota }} 次兑换
           </p>
-          <div
-            v-if="result.directURL && result.webQR"
-            class="segments share-tabs"
-          >
+          <div v-if="current && result.webQR" class="segments share-tabs">
             <button
               type="button"
               :class="{ chosen: scan }"
               :aria-pressed="scan"
               @click="scan = true"
             >
-              <Smartphone />Clash Meta 直扫
+              <Smartphone />直接导入
             </button>
             <button
               type="button"
@@ -733,6 +734,20 @@ const labels: Record<string, string> = {
             >
               网页领取
             </button>
+          </div>
+          <div v-if="scan && form.platform === 'auto'" class="format-select">
+            <label for="format">客户端</label>
+            <select id="format" v-model="format" :disabled="busy">
+              <option
+                v-for="id in Object.keys(clients).filter(
+                  (k) => result.formats[k],
+                )"
+                :key="id"
+                :value="id"
+              >
+                {{ clients[id] }}
+              </option>
+            </select>
           </div>
           <div
             v-if="result.expires <= now || (downloaded && form.quota === 1)"
@@ -746,20 +761,17 @@ const labels: Record<string, string> = {
             <div class="qr share-qr">
               <img
                 :src="shareQR"
-                :alt="scan ? 'Clash Meta 直扫二维码' : '网页领取二维码'"
+                :alt="scan ? clients[format] + ' 导入码' : '网页领取二维码'"
               />
             </div>
             <div class="scan-guide" v-if="scan">
-              <strong>Clash Meta → 配置 → ＋ → 从二维码导入</strong>
-              <p>
-                扫码后点保存。若出现
-                EOF，请暂停原代理后重试。导入后节点自动更新，整份配置无需定时刷新。
-              </p>
+              <strong>{{ guide[format] }}</strong>
+              <p>{{ directHint(format) }}</p>
             </div>
             <div v-else class="scan-guide">
               <strong>用相机或浏览器扫码领取</strong>
               <p>
-                请勿在 Clash Meta 内扫描网页码。{{
+                请勿用代理客户端扫描网页码。{{
                   form.code ? "本次分享需在网页输入提取码。" : ""
                 }}
               </p>
@@ -790,15 +802,34 @@ const labels: Record<string, string> = {
             <div class="actions">
               <a
                 :href="shareQR"
-                :download="scan ? 'NodeHub-Clash-Meta.png' : 'NodeHub-Web.png'"
+                :download="
+                  scan ? 'NodeHub-' + format + '.png' : 'NodeHub-Web.png'
+                "
                 class="btn"
                 ><QrCode />保存二维码</a
               ><button type="button" class="primary" @click="copy(shareURL)">
                 <Copy />复制链接
               </button>
             </div>
-            <button type="button" class="full btn" @click="copy(shareText)">
-              复制分享文案
+            <div class="actions quick-actions">
+              <a
+                class="btn"
+                v-if="scan && current.install"
+                :href="current.install"
+                >一键导入 {{ title }}<ArrowUpRight
+              /></a>
+              <button type="button" class="btn" @click="copy(shareText)">
+                复制分享文案
+              </button>
+            </div>
+            <button
+              v-if="scan && format === 'generic'"
+              class="btn full"
+              type="button"
+              :disabled="busy || downloaded"
+              @click="revealNodes"
+            >
+              生成长期节点码（消耗 1 次兑换）
             </button>
             <button
               v-if="scan"
@@ -808,7 +839,9 @@ const labels: Record<string, string> = {
               @click="downloadFile(true)"
             >
               <Download />{{
-                downloaded ? "离线配置已下载" : "下载离线 YAML（消耗 1 次兑换）"
+                downloaded
+                  ? "离线配置已下载"
+                  : "下载离线 " + fileType(format) + "（消耗 1 次兑换）"
               }}
             </button>
             <p class="minor">
@@ -833,12 +866,8 @@ const labels: Record<string, string> = {
                 placeholder="例如，家人的手机"
                 autofocus
               />
-              <label>客户端</label
-              ><select v-model="form.platform">
-                <option v-for="(n, c) in clients" :key="c" :value="c">
-                  {{ n }}
-                </option>
-              </select>
+              <label>设备与客户端</label>
+              <ClientPicker v-model="form.platform" auto />
               <label>分配线路</label>
               <div class="segments">
                 <button
@@ -905,15 +934,12 @@ const labels: Record<string, string> = {
                 随机生成
               </button>
             </div>
-            <p v-if="['auto', 'android'].includes(form.platform)" class="minor">
+            <p class="minor">
               {{
                 form.code
-                  ? "设置提取码后仅支持网页领取。清空提取码可使用 Clash Meta 直扫。"
-                  : "将生成 Clash Meta 直扫码及网页领取码。直扫无需打开网页，设置提取码后仅支持网页领取。"
-              }}
-            </p>
-            <p class="minor">
-              每人创建一份分享。兑换后的个人订阅可以反复更新，直到你停用或重置授权。变更访客线路可能导致其他访客短暂重连。
+                  ? "已设置提取码，仅可通过网页验证领取。"
+                  : "直接导入和网页领取共用次数。需要长期订阅时，建议发网页领取码。"
+              }}每位访客请单独创建分享。变更授权可能导致短暂重连。
             </p>
           </template>
           <p class="warning" v-else>
