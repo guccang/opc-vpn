@@ -1,0 +1,10 @@
+# 构建产物与运行数据
+/node_modules/
+/dist/
+/build/
+*.db*
+*.pem
+*.env
+*.exe
+/guest.json
+/runtime/

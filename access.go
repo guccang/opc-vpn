@@ -1,0 +1,245 @@
+// 管理邀请、个人订阅、凭据更新及不含密钥的审计记录。
+package main
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/base64"
+	"github.com/google/uuid"
+	"github.com/skip2/go-qrcode"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+var platforms = map[string]bool{"auto": true, "windows": true, "android": true, "mac": true, "ios": true}
+var codePattern = regexp.MustCompile("^[0-9]{6}$")
+
+// 口令与邀请令牌关联，令牌本身不写入数据库。
+func pinHash(token, code string) string {
+	if code == "" {
+		return ""
+	}
+	return digest(token + "|" + code)
+}
+
+// 随机生成独立的 256 位 SS2022 密钥。
+func newPSK() string {
+	var b [32]byte
+	_, err := rand.Read(b[:])
+	must(err)
+	return base64.StdEncoding.EncodeToString(b[:])
+}
+
+// 在服务端本地生成二维码，不使用外部二维码服务。
+func link(w http.ResponseWriter, url string, expires int64) {
+	img, err := qrcode.Encode(url, qrcode.Medium, 360)
+	must(err)
+	send(w, 200, map[string]any{"url": url, "qr": "data:image/png;base64," + base64.StdEncoding.EncodeToString(img), "expires": expires})
+}
+
+// 过滤不合理的时间、次数和提取码。
+func valid(in input) bool {
+	return in.Minutes >= 1 && in.Minutes <= 10080 && in.Quota >= 1 && in.Quota <= 10 && (in.Code == "" || codePattern.MatchString(in.Code))
+}
+
+// 列表中不返回可用于连接或兑换的令牌。
+func (h *hub) list(w http.ResponseWriter) {
+	guests := []guest{}
+	events := []event{}
+	rows, err := h.db.Query("SELECT id,name,platform,mode,expires,quota,used,disabled,revoked,created FROM guest ORDER BY id DESC")
+	must(err)
+	defer rows.Close()
+	for rows.Next() {
+		var g guest
+		must(rows.Scan(&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created))
+		guests = append(guests, g)
+	}
+	must(rows.Err())
+	rows, err = h.db.Query("SELECT guest.name,kind,client,at FROM events JOIN guest ON events.uid=guest.id ORDER BY events.id DESC LIMIT 200")
+	must(err)
+	defer rows.Close()
+	for rows.Next() {
+		var e event
+		must(rows.Scan(&e.Name, &e.Kind, &e.Client, &e.At))
+		events = append(events, e)
+	}
+	must(rows.Err())
+	send(w, 200, map[string]any{"guests": guests, "events": events, "now": time.Now().Unix()})
+}
+
+// 在当前事务中写入操作事件，排除网络地址、口令和订阅内容。
+func record(t *sql.Tx, id int64, kind, client string) {
+	_, err := t.Exec("INSERT INTO events(uid,kind,client,at) VALUES(?,?,?,unixepoch())", id, kind, client)
+	must(err)
+}
+
+// 一份邀请对应一个人，多个设备可共享同一授权。
+func (h *hub) create(w http.ResponseWriter, in input) {
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || len([]rune(in.Name)) > 48 || !platforms[in.Platform] || !valid(in) || (in.Mode != "both" && in.Mode != "reality" && in.Mode != "ss") {
+		fail(w, 400, "请检查备注、节点和有效期")
+		return
+	}
+	token := rand.Text() + rand.Text()
+	now := time.Now().Unix()
+	expires := now + int64(in.Minutes)*60
+	t, err := h.db.Begin()
+	must(err)
+	defer t.Rollback()
+	r, err := t.Exec("INSERT INTO guest(name,platform,mode,token,pin,expires,quota,created,uuid,psk) VALUES(?,?,?,?,?,?,?,?,?,?)", in.Name, in.Platform, in.Mode, digest(token), pinHash(token, in.Code), expires, in.Quota, now, uuid.NewString(), newPSK())
+	must(err)
+	id, err := r.LastInsertId()
+	must(err)
+	record(t, id, "创建分享", in.Platform)
+	must(t.Commit())
+	link(w, h.origin+"/s/#"+token, expires)
+}
+
+// 同步访客服务成功后才提交事务；故障时恢复数据库对应的配置。
+func (h *hub) finish(t *sql.Tx, changed bool) error {
+	if changed {
+		if err := h.engine.sync(t); err != nil {
+			t.Rollback()
+			must(h.engine.sync(h.db))
+			return err
+		}
+	}
+	err := t.Commit()
+	if err != nil && changed {
+		must(h.engine.sync(h.db))
+	}
+	return err
+}
+
+// 撤销邀请不影响旧订阅，停用与重置则立即撤销订阅和已下载的节点凭据。
+func (h *hub) change(w http.ResponseWriter, p string, in input) {
+	t, err := h.db.Begin()
+	must(err)
+	defer t.Rollback()
+	var used int
+	var disabled bool
+	err = t.QueryRow("SELECT used,disabled FROM guest WHERE id=?", in.ID).Scan(&used, &disabled)
+	if err == sql.ErrNoRows || disabled {
+		fail(w, 409, "用户不存在或已停用")
+		return
+	}
+	must(err)
+	var token, kind string
+	var exp int64
+	switch p {
+	case "/api/revoke":
+		kind = "撤销分享"
+		_, err = t.Exec("UPDATE guest SET revoked=1 WHERE id=?", in.ID)
+	case "/api/disable":
+		kind = "停用授权"
+		_, err = t.Exec("UPDATE guest SET disabled=1,revoked=1,uuid='',psk='' WHERE id=?", in.ID)
+	case "/api/replace":
+		if !valid(in) {
+			fail(w, 400, "链接参数不正确")
+			return
+		}
+		kind = "重置授权"
+		token = rand.Text() + rand.Text()
+		exp = time.Now().Unix() + int64(in.Minutes)*60
+		_, err = t.Exec("UPDATE guest SET token=?,pin=?,expires=?,quota=?,used=0,revoked=0,uuid=?,psk=? WHERE id=?", digest(token), pinHash(token, in.Code), exp, in.Quota, uuid.NewString(), newPSK(), in.ID)
+	}
+	must(err)
+	if p != "/api/revoke" {
+		_, err = t.Exec("DELETE FROM grant_token WHERE uid=?", in.ID)
+		must(err)
+		_, err = t.Exec("DELETE FROM file_claim WHERE uid=?", in.ID)
+		must(err)
+	}
+	record(t, in.ID, kind, "")
+	must(h.finish(t, used > 0 && p != "/api/revoke"))
+	if token != "" {
+		link(w, h.origin+"/s/#"+token, exp)
+		return
+	}
+	send(w, 200, true)
+}
+
+// GET 访问与链接预览不消耗次数，仅在确认兑换时签发订阅。
+func (h *hub) claim(w http.ResponseWriter, in input, redeem bool) {
+	t, err := h.db.Begin()
+	must(err)
+	defer t.Rollback()
+	var id, exp int64
+	var used, quota int
+	var pin, platform, mode string
+	key := digest(in.Token)
+	err = t.QueryRow("SELECT id,expires,used,quota,pin,platform,mode FROM guest WHERE token=? AND revoked=0 AND disabled=0 AND expires>unixepoch() AND used<quota", key).Scan(&id, &exp, &used, &quota, &pin, &platform, &mode)
+	if err == sql.ErrNoRows {
+		fail(w, 410, "链接已过期、被撤销或兑换次数已用完")
+		return
+	}
+	must(err)
+	if !redeem {
+		send(w, 200, map[string]any{"expires": exp, "remaining": quota - used, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix()})
+		return
+	}
+	if !platforms[in.Platform] || in.Platform == "auto" || (platform != "auto" && platform != in.Platform) {
+		fail(w, 400, "请选择指定的客户端")
+		return
+	}
+	if pin != "" {
+		if h.limited("pin"+key, 8) {
+			fail(w, 429, "提取码尝试过多，请稍后再试")
+			return
+		}
+		if !equal(pin, pinHash(in.Token, in.Code)) {
+			fail(w, 403, "提取码错误")
+			return
+		}
+	}
+	token := rand.Text() + rand.Text()
+	result, err := t.Exec("UPDATE guest SET used=used+1 WHERE id=? AND used<quota AND expires>unixepoch() AND disabled=0 AND revoked=0", id)
+	must(err)
+	if n, _ := result.RowsAffected(); n != 1 {
+		fail(w, 410, "邀请已失效")
+		return
+	}
+	_, err = t.Exec("INSERT INTO grant_token VALUES(?,?,?)", digest(token), id, in.Platform)
+	must(err)
+	record(t, id, "兑换订阅", in.Platform)
+	must(h.finish(t, used == 0))
+	link(w, h.origin+"/sub/"+token, 0)
+}
+
+// 订阅可以反复刷新，不消耗邀请次数，禁用立即生效。
+func (h *hub) download(w http.ResponseWriter, r *http.Request) {
+	token := strings.TrimPrefix(r.URL.Path, "/sub/")
+	var id int64
+	var client, mode, uid, key string
+	err := h.db.QueryRow("SELECT g.id,a.client,g.mode,g.uuid,g.psk FROM grant_token a JOIN guest g ON g.id=a.uid WHERE a.token=? AND g.disabled=0", digest(token)).Scan(&id, &client, &mode, &uid, &key)
+	if err == sql.ErrNoRows {
+		http.NotFound(w, r)
+		return
+	}
+	must(err)
+	data, name := h.engine.profile(client, mode, uid, key, r.URL.Query().Has("download"))
+	// 每次兑换可从领取页下载一份文件，后续客户端订阅刷新不受此限制。
+	if r.Method == "GET" && r.URL.Query().Has("download") {
+		res, e := h.db.Exec("INSERT OR IGNORE INTO file_claim VALUES(?,?)", digest(token), id)
+		must(e)
+		if n, _ := res.RowsAffected(); n != 1 {
+			fail(w, 410, "本次兑换已下载过文件，请使用个人订阅地址")
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Disposition", "attachment; filename="+name)
+	w.Header().Set("Profile-Update-Interval", "12")
+	if r.Method == "HEAD" {
+		return
+	}
+	kind := "订阅请求"
+	if r.URL.Query().Has("download") {
+		kind = "下载配置"
+	}
+	_, err = h.db.Exec("INSERT INTO events(uid,kind,client,at) VALUES(?,?,?,unixepoch())", id, kind, client)
+	must(err)
+	_, _ = w.Write([]byte(data))
+}

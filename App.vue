@@ -1,0 +1,822 @@
+<!-- 访客只看到领取流程，管理员可以分别管理邀请和长期授权。 -->
+<script setup lang="ts">
+import { ref, reactive, computed, onMounted } from "vue";
+import {
+  Network,
+  Users,
+  Plus,
+  Copy,
+  X,
+  LogOut,
+  Check,
+  Clock3,
+  Link2,
+  RefreshCw,
+  Search,
+  History,
+  Download,
+  Send,
+  ShieldCheck,
+  ArrowRight,
+  ArrowUpRight,
+  QrCode,
+  Laptop,
+  Smartphone,
+  LockKeyhole,
+  Eye,
+  EyeOff,
+  Inbox,
+} from "@lucide/vue";
+
+const visitor = location.pathname === "/s/";
+const downloaded = ref(false);
+// 在同一个标签页内打开另一条分享时重新检查令牌。
+if (visitor) window.addEventListener("hashchange", () => location.reload());
+let token = location.hash.slice(1);
+const clients: Record<string, string> = {
+  auto: "自动识别",
+  windows: "Windows · Clash Verge",
+  android: "Android · Clash Meta",
+  mac: "macOS · Clash Verge",
+  ios: "iOS · Shadowrocket",
+};
+const modes: Record<string, string> = {
+  both: "双节点",
+  reality: "Reality",
+  ss: "SS2022",
+};
+const page = ref(visitor ? "loading" : "login"),
+  tab = ref("授权管理"),
+  password = ref(""),
+  visible = ref(false),
+  busy = ref(false),
+  error = ref(""),
+  toast = ref("");
+const guests = ref<any[]>([]),
+  events = ref<any[]>([]),
+  search = ref(""),
+  modal = ref(""),
+  target = ref<any>(null),
+  result = ref<any>({}),
+  info = ref<any>({}),
+  client = ref(""),
+  code = ref("");
+const form = reactive({
+  name: "",
+  minutes: 10,
+  quota: 1,
+  platform: "auto",
+  mode: "both",
+  code: "",
+});
+let offset = 0,
+  toastTimer: any;
+const now = ref(Date.now() / 1000);
+setInterval(() => {
+  now.value = Date.now() / 1000 + offset;
+}, 1000);
+// 同一页面内用服务器时间修正手机时钟偏差。
+async function api(path: string, data: any = {}) {
+  const r = await fetch("/api/" + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  const j = await r.json();
+  if (r.status === 401 && !visitor) {
+    page.value = "login";
+    modal.value = "";
+    result.value = {};
+  }
+  if (!r.ok) throw Error(j.error || "操作未完成");
+  if (j.now) {
+    offset = j.now - Date.now() / 1000;
+    now.value = j.now;
+  }
+  return j;
+}
+// 将失败信息留在正在操作的窗口中。
+async function run(fn: () => Promise<void>) {
+  if (busy.value) return;
+  error.value = "";
+  busy.value = true;
+  try {
+    await fn();
+  } catch (e: any) {
+    error.value = e.message || "无法连接服务";
+  } finally {
+    busy.value = false;
+  }
+}
+// 管理员数据仅在通过身份校验后加载。
+async function refresh() {
+  const data = await api("list");
+  guests.value = data.guests;
+  events.value = data.events;
+  page.value = "admin";
+}
+// 判断默认客户端，用户可在自动模式下手动更换。
+function detect() {
+  const ua = navigator.userAgent;
+  return /Android/i.test(ua)
+    ? "android"
+    : /iPhone|iPad/i.test(ua) ||
+        (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
+      ? "ios"
+      : /Mac/i.test(ua)
+        ? "mac"
+        : "windows";
+}
+// 不在预览阶段自动兑换。
+onMounted(async () => {
+  if (visitor) {
+    document.title = "NodeHub · 领取订阅";
+    try {
+      info.value = await api("info", { token });
+      client.value =
+        info.value.platform === "auto" ? detect() : info.value.platform;
+      page.value = "claim";
+    } catch (e: any) {
+      page.value = "expired";
+      error.value = e.message;
+    }
+  } else {
+    try {
+      await refresh();
+    } catch {
+      page.value = "login";
+    }
+  }
+});
+// 管理员登录后清空输入框。
+function login() {
+  run(async () => {
+    await api("login", { password: password.value });
+    password.value = "";
+    await refresh();
+  });
+}
+// 清空本机已显示的后台数据。
+function logout() {
+  run(async () => {
+    await api("logout");
+    location.replace("/");
+  });
+}
+// 以分钟或小时显示分享链接的倒计时。
+function left(ts: number) {
+  const t = Math.ceil(ts - now.value);
+  if (t <= 0) return "已过期";
+  return (
+    (t >= 3600 ? Math.floor(t / 3600) + " 小时 " : "") +
+    String(Math.floor((t % 3600) / 60)).padStart(2, "0") +
+    ":" +
+    String(t % 60).padStart(2, "0")
+  );
+}
+// 显示本机所在时区。
+function date(ts: number) {
+  return new Date(ts * 1000).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  });
+}
+// 区分分享入口与实际网络权限。
+function status(g: any) {
+  return g.revoked
+    ? "已撤销"
+    : g.used >= g.quota
+      ? "已领完"
+      : g.expires <= now.value
+        ? "已过期"
+        : "可兑换";
+}
+const active = computed(
+  () => guests.value.filter((g) => !g.disabled && g.used > 0).length,
+);
+const openCount = computed(
+  () => guests.value.filter((g) => status(g) === "可兑换").length,
+);
+const filtered = computed(() =>
+  guests.value.filter((g) =>
+    g.name.toLowerCase().includes(search.value.trim().toLowerCase()),
+  ),
+);
+// 创建与重置使用相同的邀请限制。
+function open(action: string, g: any = null) {
+  target.value = g;
+  error.value = "";
+  result.value = {};
+  modal.value = action;
+  Object.assign(form, {
+    name: g?.name || "",
+    minutes: 10,
+    quota: 1,
+    platform: g?.platform || "auto",
+    mode: g?.mode || "both",
+    code: "",
+  });
+}
+// 关闭后不在普通管理列表回显私人链接。
+function close() {
+  if (!busy.value) {
+    modal.value = "";
+    error.value = "";
+    result.value = {};
+    form.code = "";
+  }
+}
+// 生成六位提取码，由分享人另行发送。
+function makeCode() {
+  form.code = String(
+    crypto.getRandomValues(new Uint32Array(1))[0] % 1000000,
+  ).padStart(6, "0");
+}
+// 变更授权后刷新列表，生成的明文分享地址只在此时显示。
+function submit() {
+  run(async () => {
+    const action = modal.value;
+    const data = await api(action, { ...form, id: target.value?.id });
+    if (data.url) {
+      result.value = data;
+      modal.value = "result";
+    } else {
+      modal.value = "";
+      notice("已更新授权");
+    }
+    await refresh();
+  });
+}
+// 在用户确认客户端后发起一次兑换。
+function claim() {
+  run(async () => {
+    result.value = await api("redeem", {
+      token,
+      platform: client.value,
+      code: code.value,
+    });
+    page.value = "done";
+    history.replaceState(null, "", "/s/");
+    token = "";
+    code.value = "";
+  });
+}
+// 剪贴板操作反馈。
+function notice(s: string) {
+  toast.value = s;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (toast.value = ""), 2400);
+}
+// 复制由用户显式触发，不写入远程剪贴板服务。
+async function copy(s: string) {
+  try {
+    await navigator.clipboard.writeText(s);
+    notice("已复制到剪贴板");
+  } catch {
+    notice("请长按链接手动复制");
+  }
+}
+const install = computed(
+  () =>
+    "clash://install-config?url=" +
+    encodeURIComponent(result.value.url) +
+    "&name=NodeHub",
+);
+// 单次手动下载与客户端订阅刷新分开计数。
+async function downloadFile() {
+  if (downloaded.value || busy.value) return;
+  busy.value = true;
+  try {
+    const r = await fetch(result.value.url + "?download=1");
+    if (!r.ok) {
+      notice("下载不可用，请检查个人订阅");
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob());
+    a.download = client.value === "ios" ? "NodeHub.txt" : "NodeHub.yaml";
+    a.click();
+    downloaded.value = true;
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  } catch {
+    notice("下载失败，请检查网络");
+  } finally {
+    busy.value = false;
+  }
+}
+const labels: Record<string, string> = {
+  create: "创建分享",
+  replace: "重置授权",
+  disable: "停用用户",
+  revoke: "撤销分享",
+  result: "分享链接已生成",
+};
+</script>
+
+<template>
+  <div v-if="page !== 'admin'" class="gate">
+    <section class="portal" :class="{ wide: !visitor }">
+      <aside v-if="!visitor">
+        <div class="brand"><Network />NodeHub</div>
+        <div class="lead">
+          <small>PRIVATE NETWORK</small>
+          <h1>节点分发中心</h1>
+          <p>创建临时邀请，管理每一份个人订阅。</p>
+        </div>
+        <svg class="map" viewBox="0 0 420 265" fill="none" aria-hidden="true">
+          <g stroke="#72dfc8" opacity=".24">
+            <circle
+              v-for="r in [56, 91, 126, 161, 196, 231]"
+              cx="207"
+              cy="188"
+              :r="r"
+              :key="r"
+            />
+          </g>
+          <path
+            d="M-10 190Q84 9 207 155T431 84M58 266Q155 32 338 84"
+            stroke="#67dfbf"
+            stroke-width="1.8"
+            stroke-dasharray="5 5"
+          />
+          <g
+            v-for="p in [
+              [69, 109],
+              [207, 155],
+              [338, 84],
+              [310, 217],
+              [102, 189],
+            ]"
+            :key="p[0]"
+            :transform="'translate(' + p.join(' ') + ')'"
+          >
+            <circle r="16" fill="#60f0cb" opacity=".13" />
+            <circle r="6" fill="#92ffde" />
+          </g>
+        </svg>
+      </aside>
+      <section class="paper">
+        <div class="brand dark" v-if="visitor"><Network />NodeHub</div>
+        <form v-if="page === 'login'" @submit.prevent="login">
+          <div class="square"><LockKeyhole /></div>
+          <h2>管理员登录</h2>
+          <p>使用独立的 NodeHub 管理密码。</p>
+          <label>管理密码</label>
+          <div class="field">
+            <input
+              required
+              :type="visible ? 'text' : 'password'"
+              v-model="password"
+              autocomplete="current-password"
+              placeholder="输入管理密码"
+            /><button
+              type="button"
+              class="icon"
+              aria-label="显示或隐藏密码"
+              @click="visible = !visible"
+            >
+              <component :is="visible ? EyeOff : Eye" />
+            </button>
+          </div>
+          <p class="err" v-if="error">{{ error }}</p>
+          <button class="primary full" :disabled="busy">
+            登录后台 <ArrowRight />
+          </button>
+        </form>
+        <template v-if="page === 'loading'">正在检查分享链接…</template>
+        <template v-if="page === 'expired'"
+          ><div class="square"><Clock3 /></div>
+          <h2>分享不可用</h2>
+          <p>{{ error }}</p>
+          <p>请向分享人索取新链接。</p></template
+        >
+        <form v-if="page === 'claim'" @submit.prevent="claim">
+          <h2>领取个人订阅</h2>
+          <p>{{ modes[info.mode] }} · 还可兑换 {{ info.remaining }} 次</p>
+          <div class="hint">
+            <Clock3 />邀请剩余时间 <b>{{ left(info.expires) }}</b>
+          </div>
+          <label>选择使用设备</label>
+          <div class="options">
+            <button
+              type="button"
+              v-for="c in info.platform === 'auto'
+                ? ['windows', 'android', 'mac', 'ios']
+                : [info.platform]"
+              :key="c"
+              :class="{ chosen: client === c }"
+              @click="client = c"
+            >
+              <component
+                :is="['android', 'ios'].includes(c) ? Smartphone : Laptop"
+              />{{ clients[c] }}<Check v-if="client === c" />
+            </button>
+          </div>
+          <template v-if="info.protected"
+            ><label>六位提取码</label
+            ><input
+              v-model="code"
+              inputmode="numeric"
+              required
+              pattern="[0-9]{6}"
+              maxlength="6"
+          /></template>
+          <p class="err" v-if="error">{{ error }}</p>
+          <button class="primary full" :disabled="busy || info.expires <= now">
+            {{ busy ? "正在准备…" : "确认兑换" }} <ArrowRight />
+          </button>
+          <p class="minor">
+            确认后消耗一次兑换机会。请保存个人订阅地址，后续更新无需再次兑换。
+          </p>
+        </form>
+        <template v-if="page === 'done'">
+          <h2>订阅已就绪</h2>
+          <p>{{ clients[client] }} · 仅供本人使用</p>
+          <div class="qr"><img :src="result.qr" alt="个人订阅二维码" /></div>
+          <div class="field">
+            <input
+              readonly
+              :value="result.url"
+              @focus="($event.target as HTMLInputElement).select()"
+            /><button
+              class="icon"
+              @click="copy(result.url)"
+              aria-label="复制地址"
+            >
+              <Copy />
+            </button>
+          </div>
+          <button class="primary full" @click="copy(result.url)">
+            <Copy />复制个人订阅地址
+          </button>
+          <a class="btn full" v-if="client !== 'ios'" :href="install"
+            >尝试一键导入 <ArrowUpRight
+          /></a>
+          <button
+            class="btn full"
+            :disabled="busy || downloaded"
+            @click="downloadFile"
+          >
+            <Download />{{
+              downloaded
+                ? "已下载配置"
+                : client === "ios"
+                  ? "下载节点链接 TXT（一次）"
+                  : "下载 YAML 配置（一次）"
+            }}
+          </button>
+          <p class="minor">
+            {{
+              client === "android"
+                ? "Clash Meta → 配置 → ＋ → 从 URL 导入。"
+                : client === "ios"
+                  ? "Shadowrocket → ＋ → 类型选择 Subscribe，粘贴地址。"
+                  : "Clash Verge → 订阅 → 粘贴地址 → 导入。"
+            }}请在离开前保存订阅地址。分享过期后仍可更新，管理员停用或重置授权后失效。
+          </p>
+        </template>
+      </section>
+    </section>
+  </div>
+  <template v-else>
+    <header>
+      <div class="wrap top">
+        <div class="brand dark"><Network />NodeHub</div>
+        <span class="divider"></span><span class="muted">管理控制台</span
+        ><button class="ghost" @click="logout"><LogOut />退出</button>
+      </div>
+    </header>
+    <main class="wrap">
+      <section class="heading">
+        <div>
+          <h1>节点分发</h1>
+          <p>管理临时分享、个人订阅和访客权限。</p>
+        </div>
+        <button class="primary" @click="open('create')">
+          <Plus />创建分享
+        </button>
+      </section>
+      <section class="metrics">
+        <div
+          v-for="(m, i) in [
+            { n: '访客总数', v: guests.length, icon: Users },
+            { n: '可兑换链接', v: openCount, icon: Link2 },
+            { n: '已授权访客', v: active, icon: ShieldCheck },
+          ]"
+          :key="i"
+        >
+          <span class="square"><component :is="m.icon" /></span>
+          <div>
+            {{ m.n }}<strong>{{ m.v }}</strong>
+          </div>
+        </div>
+      </section>
+      <div class="panel">
+        <div class="toolbar">
+          <nav>
+            <button
+              v-for="t in ['授权管理', '操作记录']"
+              :class="{ selected: tab === t }"
+              @click="tab = t"
+              :key="t"
+            >
+              <component :is="t === '授权管理' ? Users : History" />{{ t }}
+            </button>
+          </nav>
+          <div class="find" v-if="tab === '授权管理'">
+            <Search /><input v-model="search" placeholder="搜索访客备注" />
+          </div>
+          <button class="icon" aria-label="刷新列表" @click="run(refresh)">
+            <RefreshCw />
+          </button>
+        </div>
+        <p v-if="error && !modal" class="err">{{ error }}</p>
+        <template v-if="tab === '授权管理'">
+          <div v-if="!filtered.length" class="empty">
+            <div class="square"><Send /></div>
+            <h3>{{ search ? "没有匹配的访客" : "创建第一份分享" }}</h3>
+            <p>
+              {{
+                search
+                  ? "换一个关键词试试。"
+                  : "对方打开链接并确认兑换后，即可获得独立的个人订阅。"
+              }}
+            </p>
+            <button v-if="!search" class="btn" @click="open('create')">
+              <Plus />创建分享
+            </button>
+          </div>
+          <div v-else class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>访客 / 客户端</th>
+                  <th>授权状态</th>
+                  <th>分享状态</th>
+                  <th>已兑换</th>
+                  <th>链接到期</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="g in filtered" :key="g.id">
+                  <td>
+                    <strong>{{ g.name }}</strong
+                    ><small
+                      >{{ clients[g.platform] }} · {{ modes[g.mode] }}</small
+                    >
+                  </td>
+                  <td>
+                    <span
+                      class="badge"
+                      :class="{ good: g.used && !g.disabled }"
+                      >{{
+                        g.disabled ? "已停用" : g.used ? "使用中" : "未激活"
+                      }}</span
+                    >
+                  </td>
+                  <td>{{ status(g) }}</td>
+                  <td>{{ g.used }} / {{ g.quota }}</td>
+                  <td>{{ date(g.expires) }}</td>
+                  <td>
+                    <div v-if="!g.disabled" class="row">
+                      <button
+                        v-if="!g.revoked && g.expires > now"
+                        class="link"
+                        @click="open('revoke', g)"
+                      >
+                        撤销分享</button
+                      ><button class="link" @click="open('replace', g)">
+                        重置</button
+                      ><button class="link red" @click="open('disable', g)">
+                        停用
+                      </button>
+                    </div>
+                    <span v-else>—</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+        <template v-else>
+          <div v-if="!events.length" class="empty">
+            <Inbox />
+            <p>还没有操作记录</p>
+          </div>
+          <div v-else class="scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>访客</th>
+                  <th>操作</th>
+                  <th>客户端</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(e, i) in events" :key="i">
+                  <td>{{ date(e.at) }}</td>
+                  <td>{{ e.name }}</td>
+                  <td>{{ e.kind }}</td>
+                  <td>{{ clients[e.client] || "—" }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+      </div>
+      <footer>
+        <ShieldCheck />{{
+          tab === "授权管理"
+            ? "撤销分享只关闭兑换入口。停用会同时注销订阅和已下载的节点凭据。"
+            : "显示最近 200 条记录，时间按本机时区显示。"
+        }}
+      </footer>
+    </main>
+    <div v-if="modal" class="shade">
+      <form
+        class="dialog"
+        @submit.prevent="submit"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div class="row title">
+          <h2>{{ labels[modal] }}</h2>
+          <button class="icon" type="button" @click="close" aria-label="关闭">
+            <X />
+          </button>
+        </div>
+        <template v-if="modal === 'result'">
+          <p>
+            发给 {{ form.name }} · 剩余 {{ left(result.expires) }} ·
+            {{ form.quota }} 次兑换
+          </p>
+          <div class="qr"><img :src="result.qr" alt="临时分享二维码" /></div>
+          <div class="field">
+            <input
+              readonly
+              :value="result.url"
+              @focus="($event.target as HTMLInputElement).select()"
+            /><button
+              type="button"
+              class="icon"
+              @click="copy(result.url)"
+              aria-label="复制分享链接"
+            >
+              <Copy />
+            </button>
+          </div>
+          <div v-if="form.code" class="hint">
+            另行发送提取码 <b>{{ form.code }}</b><button
+              type="button"
+              class="icon"
+              @click="copy(form.code)"
+            >
+              <Copy />
+            </button>
+          </div>
+          <div class="actions">
+            <a :href="result.qr" download="NodeHub.png" class="btn"
+              ><QrCode />保存二维码</a
+            ><button type="button" class="primary" @click="copy(result.url)">
+              <Copy />复制链接
+            </button>
+          </div>
+          <button
+            type="button"
+            class="full btn"
+            @click="
+              copy(
+                '请在 ' +
+                  date(result.expires) +
+                  ' 前打开链接领取个人订阅，兑换后请保存订阅地址。' +
+                  (form.code ? '提取码将单独发送。' : '') +
+                  '\n' +
+                  result.url,
+              )
+            "
+          >
+            复制分享文案
+          </button>
+          <p class="minor">
+            链接仅在此处显示，关闭前请保存。请勿把同一授权分给不同的人。
+          </p>
+        </template>
+        <template v-else>
+          <template v-if="modal === 'create' || modal === 'replace'">
+            <template v-if="modal === 'create'">
+              <label>访客备注</label
+              ><input
+                required
+                v-model.trim="form.name"
+                maxlength="48"
+                placeholder="例如，家人的手机"
+                autofocus
+              />
+              <label>客户端</label
+              ><select v-model="form.platform">
+                <option v-for="(n, c) in clients" :key="c" :value="c">
+                  {{ n }}
+                </option>
+              </select>
+              <label>分配线路</label>
+              <div class="segments">
+                <button
+                  type="button"
+                  v-for="(n, m) in modes"
+                  :class="{ chosen: form.mode === m }"
+                  @click="form.mode = m"
+                  :key="m"
+                >
+                  {{ n }}
+                </button>
+              </div>
+            </template>
+            <p v-else class="warning">
+              重置「{{
+                target.name
+              }}」将立即注销旧邀请、订阅和节点凭据，并生成新邀请。
+            </p>
+            <div class="pair">
+              <div>
+                <label>有效期（分钟）</label
+                ><input
+                  type="number"
+                  min="1"
+                  max="10080"
+                  required
+                  v-model.number="form.minutes"
+                />
+              </div>
+              <div>
+                <label>可兑换次数</label
+                ><input
+                  type="number"
+                  min="1"
+                  max="10"
+                  required
+                  v-model.number="form.quota"
+                />
+              </div>
+            </div>
+            <div class="presets">
+              <button
+                type="button"
+                v-for="(v, k) of {
+                  '10 分钟': 10,
+                  '1 小时': 60,
+                  '24 小时': 1440,
+                }"
+                @click="form.minutes = v"
+                :key="k"
+              >
+                {{ k }}
+              </button>
+            </div>
+            <label>提取码（可选）</label>
+            <div class="field">
+              <input
+                inputmode="numeric"
+                maxlength="6"
+                pattern="[0-9]{6}"
+                v-model="form.code"
+                placeholder="留空或输入六位数字"
+              /><button type="button" class="link" @click="makeCode">
+                随机生成
+              </button>
+            </div>
+            <p class="minor">
+              每人创建一份分享。兑换后的个人订阅可以反复更新，直到你停用或重置授权。变更访客线路可能导致其他访客短暂重连。
+            </p>
+          </template>
+          <p class="warning" v-else>
+            {{
+              modal === "disable"
+                ? "停用「" +
+                  target.name +
+                  "」将立即注销该用户的分享、订阅和节点凭据。此操作不可恢复。"
+                : "撤销「" +
+                  target.name +
+                  "」的临时链接？已经兑换的个人订阅仍可正常使用。"
+            }}
+          </p>
+          <div class="actions">
+            <button type="button" @click="close">取消</button
+            ><button
+              :disabled="busy"
+              :class="modal === 'create' ? 'primary' : 'danger'"
+            >
+              {{ modal === "create" ? "生成临时链接" : labels[modal] }}
+            </button>
+          </div>
+        </template>
+        <p class="err" v-if="error">{{ error }}</p>
+      </form>
+    </div>
+  </template>
+  <div class="toast" v-if="toast">{{ toast }}</div>
+</template>

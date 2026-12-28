@@ -1,0 +1,13 @@
+#!/bin/sh
+# 只更新属于当前站点 IP 的证书，原子切换公私钥组合文件。
+set -eu
+. /etc/nodehub/admin.env
+[ "$RENEWED_LINEAGE" = "/etc/letsencrypt/live/$NODE_IP" ] || exit 0
+umask 077
+tmp="$(mktemp /etc/nodehub/site.XXXXXX)"
+trap 'rm -f -- "$tmp"' EXIT
+cat "$RENEWED_LINEAGE/fullchain.pem" "$RENEWED_LINEAGE/privkey.pem" > "$tmp"
+openssl x509 -in "$tmp" -checkend 3600 -noout
+chown root:nodehub "$tmp"
+chmod 0640 "$tmp"
+mv -f -- "$tmp" /etc/nodehub/site.pem
