@@ -107,8 +107,9 @@ const shareText = computed(() => {
   const how = scan.value
     ? linkGuide[format.value] +
       "。请在到期前完成首次导入，临时链接过期后无法再次拉取。"
-    : "请用浏览器打开链接领取个人订阅。" +
-      (form.code ? "提取码将单独发送。" : "");
+    : "请在浏览器中打开，" +
+      (form.code ? "输入另行发送的提取码，" : "") +
+      "确认兑换后将订阅地址导入客户端。请勿直接导入此网页链接。";
   return (
     "NodeHub · " +
     (scan.value ? clients[format.value] : "网页领取") +
@@ -125,12 +126,11 @@ const shareText = computed(() => {
     shareURL.value
   );
 });
-// 共享链接默认显示网页领取，补发码始终直接导入。
+// 普通和共享邀请都优先展示客户端导入码。设置提取码时服务端只提供网页入口。
 function showInvite(data: any) {
   result.value = data;
   format.value = form.platform === "auto" ? "android" : form.platform;
-  scan.value =
-    Boolean(data.formats?.[format.value]) && !(form.shared && data.webQR);
+  scan.value = Boolean(data.formats?.[format.value]);
   cards.value = [];
   downloaded.value = false;
   modal.value = "result";
@@ -963,6 +963,12 @@ const labels: Record<string, string> = {
             }}
           </div>
           <template v-else>
+            <div v-if="!scan" class="scan-guide warning">
+              <strong>仅用相机或浏览器扫码，勿用 Clash 扫此码</strong>
+              <p>
+                打开网页后，{{ form.code ? "输入提取码，" : "" }}确认兑换，再将订阅地址导入客户端。
+              </p>
+            </div>
             <div class="qr share-qr">
               <img
                 :src="shareQR"
@@ -973,14 +979,6 @@ const labels: Record<string, string> = {
               <strong>{{ guide[format] }}</strong>
               <p>{{ directHint(format) }}</p>
             </div>
-            <div v-else class="scan-guide">
-              <strong>用相机或浏览器扫码领取</strong>
-              <p>
-                请勿用代理客户端扫描网页码。{{
-                  form.code ? "本次分享需在网页输入提取码。" : ""
-                }}
-              </p>
-            </div>
             <div class="field">
               <input
                 readonly
@@ -990,7 +988,7 @@ const labels: Record<string, string> = {
                 type="button"
                 class="icon"
                 @click="copy(shareURL)"
-                aria-label="复制分享链接"
+                :aria-label="scan ? '复制客户端导入地址' : '复制浏览器领取地址'"
               >
                 <Copy />
               </button>
@@ -1011,9 +1009,9 @@ const labels: Record<string, string> = {
                   scan ? 'NodeHub-' + format + '.png' : 'NodeHub-Web.png'
                 "
                 class="btn"
-                ><QrCode />保存二维码</a
+                ><QrCode />{{ scan ? "保存导入码" : "保存网页码" }}</a
               ><button type="button" class="primary" @click="copy(shareURL)">
-                <Copy />复制链接
+                <Copy />{{ scan ? "复制导入链接" : "复制网页链接" }}
               </button>
             </div>
             <div class="actions quick-actions">
@@ -1188,7 +1186,7 @@ const labels: Record<string, string> = {
                     form.code
                       ? "已设置提取码，仅可通过网页验证领取。"
                       : form.shared
-                        ? "建议发送网页领取码，让玩家选择自己的客户端。授权时间全组共用。"
+                        ? "客户端扫码请选择「直接导入」。如需玩家自行选择客户端，可发送网页领取链接。"
                         : "直接导入和网页领取共用次数。每位访客请单独创建分享。"
                   }}授权生效或中断时，其他访客可能短暂重连。
                 </p>
