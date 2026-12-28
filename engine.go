@@ -29,7 +29,7 @@ type keys struct{ Private, Public, Short, SS string }
 type service struct {
 	keys
 	host                string
-	live                *guestBox
+	live                interface{ stop() }
 	meters              *ledger
 	listen              string
 	realityPort, ssPort int
@@ -62,80 +62,6 @@ func newEngine(db *sql.DB, host string) *service {
 	_, err = db.Exec("INSERT INTO kv VALUES('guest',?)", b)
 	must(err)
 	return e
-}
-
-// 停止旧引擎，解除监听并使未结束的连接失效。
-func (e *service) stop() {
-	if e.live != nil {
-		e.live.stop()
-		e.live = nil
-	}
-}
-
-// 按有效授权构造独立访客引擎，生产环境沿用原端口。
-func (e *service) sync(r reader) error {
-	rows, err := r.Query("SELECT g.id,mode,uuid,psk FROM guest g JOIN plans p ON g.id=p.uid WHERE g.disabled=0 AND g.used>0 AND p.state='active' ORDER BY g.id")
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var v, s, ins []obj
-	listen, rp, sp := e.listen, e.realityPort, e.ssPort
-	if listen == "" {
-		listen = "0.0.0.0"
-	}
-	if rp == 0 {
-		rp = 9443
-	}
-	if sp == 0 {
-		sp = 8389
-	}
-	for rows.Next() {
-		var id int64
-		var mode, uid, key string
-		if err = rows.Scan(&id, &mode, &uid, &key); err != nil {
-			return err
-		}
-		name := fmt.Sprintf("guest-%d", id)
-		if mode != "ss" {
-			v = append(v, obj{"name": name, "uuid": uid, "flow": "xtls-rprx-vision"})
-		}
-		if mode != "reality" {
-			s = append(s, obj{"name": name, "password": key})
-		}
-	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	if len(v) > 0 {
-		ins = append(ins, obj{"type": "vless", "tag": "guest-vless", "listen": listen, "listen_port": rp, "users": v,
-			"tls": obj{"enabled": true, "server_name": sni, "reality": obj{"enabled": true, "handshake": obj{"server": sni, "server_port": 443}, "private_key": e.Private, "short_id": []string{e.Short}}}})
-	}
-	if len(s) > 0 {
-		ins = append(ins, obj{"type": "shadowsocks", "tag": "guest-ss", "listen": listen, "listen_port": sp, "method": cipher, "password": e.SS, "users": s})
-	}
-	if len(ins) == 0 {
-		e.stop()
-		return nil
-	}
-	config := obj{"log": obj{"disabled": true}, "inbounds": ins, "outbounds": []obj{{"type": "direct"}}, "route": obj{"rules": []obj{
-		{"ip_is_private": true, "action": "reject"}, {"ip_cidr": []string{e.host + "/32", "169.254.0.0/16", "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4"}, "action": "reject"},
-	}}}
-	b, err := json.Marshal(config)
-	if err != nil {
-		return err
-	}
-	next, err := newGuestBox(b, e.meters)
-	if err != nil {
-		return err
-	}
-	e.stop()
-	if err = next.Start(); err != nil {
-		next.stop()
-		return err
-	}
-	e.live = next
-	return nil
 }
 
 // 为不同客户端输出订阅或本地文件；只下发该用户选择的线路。

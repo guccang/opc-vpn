@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
+	"maps"
 	"net/http"
 	"strings"
 	"time"
@@ -43,6 +45,7 @@ type plan struct {
 }
 
 type rowPlan struct {
+	uuid string
 	plan
 	shared   bool
 	id       int64
@@ -271,7 +274,7 @@ func (p *plan) fields() []any {
 
 // 在事务中读取授权快照，不持有游标执行更新。
 func loadPlans(t *sql.Tx) ([]rowPlan, error) {
-	rows, err := t.Query("SELECT g.id,g.used,g.disabled,g.quota=0," + planColumns + " FROM guest g JOIN plans p ON p.uid=g.id")
+	rows, err := t.Query("SELECT g.id,g.used,g.disabled,g.quota=0,g.uuid," + planColumns + " FROM guest g JOIN plans p ON p.uid=g.id")
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +282,7 @@ func loadPlans(t *sql.Tx) ([]rowPlan, error) {
 	var result []rowPlan
 	for rows.Next() {
 		var p rowPlan
-		if err = rows.Scan(append([]any{&p.id, &p.used, &p.disabled, &p.shared}, p.fields()...)...); err != nil {
+		if err = rows.Scan(append([]any{&p.id, &p.used, &p.disabled, &p.shared, &p.uuid}, p.fields()...)...); err != nil {
 			return nil, err
 		}
 		result = append(result, p)
@@ -334,7 +337,11 @@ func (h *hub) commitPlans(t *sql.Tx, now int64, force bool, change *input, claim
 	if err != nil {
 		return err
 	}
-	pending := h.meters.snapshot()
+	// Web 不接管计量。只有代理进程读取并核销内存中的未落盘流量。
+	var pending map[int64]delta
+	if h.remote == nil {
+		pending = h.meters.snapshot()
+	}
 	changed, found := force, false
 	for i := range plans {
 		p := &plans[i]
@@ -380,6 +387,24 @@ func (h *hub) commitPlans(t *sql.Tx, now int64, force bool, change *input, claim
 	if change != nil && !found {
 		return policyError("用户不存在")
 	}
+	if h.remote != nil {
+		// 先提交再通知，避免持有 SQLite 写锁等待另一个写事务。若通知丢失，代理每秒仍会读取已提交状态。
+		if err = t.Commit(); err != nil {
+			return err
+		}
+		if err = h.remote.sync(h.db); err != nil {
+			log.Print("策略已提交，等待代理进程定时同步")
+		}
+		return nil
+	}
+	// Web 重启或只改限制时，不触碰现有监听器。即便 Web 在提交后退出，也能识别新的有效凭据集合。
+	current := make(map[int64]string)
+	for _, p := range plans {
+		if p.State == "active" && p.used > 0 && !p.disabled {
+			current[p.id] = p.uuid
+		}
+	}
+	changed = changed || !maps.Equal(h.activeUsers, current)
 	if changed {
 		if err = h.engine.sync(t); err != nil {
 			_ = t.Rollback()
@@ -395,6 +420,7 @@ func (h *hub) commitPlans(t *sql.Tx, now int64, force bool, change *input, claim
 		}
 		return err
 	}
+	h.activeUsers = current
 	h.meters.publish(plans, pending)
 	return nil
 }
@@ -411,6 +437,9 @@ func (h *hub) settle(now int64, force bool) error {
 
 // 后台独立的授权管理动作，禁止通过旧版重置邀请绕过额度。
 func (h *hub) manage(w http.ResponseWriter, in input) {
+	if !h.flushRuntime(w) {
+		return
+	}
 	t, err := h.db.Begin()
 	must(err)
 	defer t.Rollback()
@@ -446,7 +475,7 @@ func (h *hub) entitled(t *sql.Tx, id int64) (plan, bool) {
 	var p plan
 	must(t.QueryRow("SELECT "+planColumns+" FROM plans p WHERE uid=?", id).Scan(p.fields()...))
 	now := time.Now().Unix()
-	return p, !p.Paused && p.State != "disabled" && (p.Until == 0 || p.Until > now) && !h.meters.exhausted(id, p)
+	return p, !p.Paused && p.State != "disabled" && (p.Until == 0 || p.Until > now) && !h.exhausted(id, p)
 }
 
 // 订阅客户端可按标准响应头展示上行、下行和限制。

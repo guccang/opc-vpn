@@ -1,3 +1,5 @@
+//go:build !web
+
 // 使用和服务器相同版本的 sing-box 出站处理器按已认证用户计量，不开放统计端口。
 package main
 

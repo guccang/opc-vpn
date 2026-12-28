@@ -1,6 +1,6 @@
 # NodeHub
 
-NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 和 TypeScript 构建前端，Go 服务在 8443 直接提供 HTTPS，SQLite 保存邀请、授权、访客密钥、流量和操作记录。管理地址为 `https://公网IPv4:8443/admin`，无需域名。
+NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 和 TypeScript 构建前端，独立 Web 服务在 8443 提供 HTTPS，常驻代理进程负责访客转发与计量，SQLite 保存邀请、授权、访客密钥、流量和操作记录。管理地址为 `https://公网IPv4:8443/admin`，无需域名。
 
 ## 许可证
 
@@ -103,10 +103,28 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 - NodeHub 集成 sing-box 1.14.11 的访客引擎，按需监听 9443/TCP 与 8389/TCP、UDP，无需统计端口。只有有效访客加入引擎。有效用户集合变化时会重建访客引擎，其他访客可能需短暂重连。全部用户失效后关闭监听。订阅通过 `Subscription-Userinfo` 响应头附带配额信息。
 - 传输时按已认证用户检查剩余额度和到期时间，下载并发写入先预留再结算。每秒检查一次生效、到期及重置，并将增量写入 SQLite。正常退出会尝试结清。异常断电或进程崩溃可能丢失末次落盘后的增量。
 - 8443/TCP 使用 Let's Encrypt 公网 IP 证书。Certbot standalone 续期时需要公网 80/TCP 可达。续期钩子将证书和私钥原子替换至 `/etc/nodehub/site.pem`，新 TLS 连接自动加载。检查定时器用 `systemctl list-timers --all | grep certbot`。
-- 管理会话 8 小时有效，使用 Secure、HttpOnly、SameSite=Strict Cookie。登录和兑换有限速。站点应保持直连 HTTPS，不要在上游记录订阅请求路径。管理会话在服务重启后失效。
+- 管理会话 8 小时有效，使用 Secure、HttpOnly、SameSite=Strict Cookie。登录和兑换有限速。站点应保持直连 HTTPS，不要在上游记录订阅请求路径。管理会话在 Web 进程重启后失效。
 - `/var/lib/nodehub/nodehub.db` 包含敏感节点凭据。请用 SQLite 在线备份或停机备份，并限制访问权限。删除数据库将导致所有访客授权失效。初始管理密码摘要位于 `/etc/nodehub/admin.env`。只使用高熵随机管理密码。
 - 新签发的长期订阅令牌使用 AES-256-GCM 加密保存。首次启动时在数据库旁生成独立的 `/var/lib/nodehub/nodehub.db.subkey`，仅服务账户可读写。请将密钥与数据库分开安全备份，恢复时使用相匹配的密钥。若密钥遗失或不匹配，已签发订阅仍可下载，查看和签发长期订阅暂停，恢复密钥后重启服务即可。
-- 排查服务使用 `systemctl status nodehub` 和 `journalctl -u nodehub`。停止分发服务会同时停止访客线路，原有个人线路继续运行。
+- Web 进程通过权限为 0600 的本机 Unix 套接字 `/run/nodehub-engine/control.sock` 请求计量同步、查看名额和管理会话。仅代理进程核销流量增量。两者使用同一份 SQLite，写事务按顺序执行。授权提交后立即通知代理，若通知丢失，代理在下一轮定时结算时重新核对有效授权集合。
+- Web 停止时，已导入设备的访客连接、并发限制、到期控制和计量继续运行。后台、领取和订阅刷新需等待 Web 恢复。仅静态页面更新不会终止管理会话。重启代理进程会让访客重连，内存中的 IP 明细和保留名额也会清空。
+
+## 独立发布
+
+| 更新范围 | 在受保护的发布目录中执行 | 对在线连接的影响 |
+| --- | --- | --- |
+| 页面、样式、前端脚本 | `bash deploy/install.sh assets` | 先复制哈希资源，再原子替换入口，任何服务都不重启 |
+| 控制台、订阅、登录或管理 API | `bash deploy/install.sh web` | Web 文件或单元变化时仅重启 Web，访客转发继续 |
+| sing-box、连接准入、计量、定时结算 | `bash deploy/install.sh engine` | 二进制或单元变化时重启代理，安排在维护窗口 |
+| 首次安装或从单进程升级 | `bash deploy/install.sh install` | 首次拆分需停旧进程一次，保留原数据库、密钥和端口 |
+
+已拆分部署默认选择 `web`。单独重启控制台使用 `systemctl restart nodehub-web`，与原服务名 `nodehub.service` 等效。代理进程为 `nodehub-engine.service`，独立开机启动。两个服务不互相传播停止和重启操作。若同时修改数据库结构或内部协议，先检查新旧进程的兼容性。
+
+```sh
+# 查看运行状态、进程号和日志。仅更新 Web 后，代理的 MainPID 应保持不变。
+systemctl show nodehub nodehub-engine -p Id -p MainPID -p ActiveState -p NRestarts
+journalctl -u nodehub -u nodehub-engine -n 50 --no-pager
+```
 
 ## 构建与更新
 
@@ -116,6 +134,9 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 # 安装锁定依赖并构建前端
 npm ci
 npm run build
+
+# 两个数据库连接和本机套接字验证 Web 重启、流量连续性和代理断线行为
+go test -tags=with_utls -run '^TestSplitLifecycle$' -count=1 .
 
 # 只验证并发切换、按来源统计和旧授权兼容
 go test -tags=with_utls -run '^(TestIP.*|TestSharedConnectionPool|TestSharedLimitMigration|TestSharedCustomLimit)$' -count=1 .
@@ -129,8 +150,10 @@ go test -tags=with_utls -run '^(TestInviteLifecycle|TestAndroidDirect|TestClient
 # Linux 隔离验收，占用回环端口 33578 到 33583 以及临时回声端口，需可访问公共 HTTPS 和 DNS
 go test -tags=with_utls,integration -run '^(TestMeteredGuestRoutes|TestSharedRoutes)$' -count=1 .
 
-# 交叉编译服务端
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags=with_utls -trimpath -ldflags="-s -w" -o build/nodehub .
+# 按改动范围构建，Web 目标不链接 sing-box。
+mkdir -p build
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags=web -trimpath -ldflags="-s -w" -o build/nodehub-web .
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags=with_utls -trimpath -ldflags="-s -w" -o build/nodehub-engine .
 ```
 
-发布时在受保护的暂存目录放置 `build/nodehub`、`dist/`、`deploy/`。初次部署需要预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书和暂存目录下权限 0600 的 `admin.env`，其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为随机管理密码的 SHA-256 小写十六进制摘要。更新前请备份 SQLite 与旧版本，沿用现有后台凭据。升级时自动添加并发模式、单 IP 上限与空闲等待等字段。保留旧组已设置的连接上限，早期未配置此项的共享组沿用 10 条。普通授权保持不限制并发。回退旧程序前，请注意旧程序将按连接数执行原先的上限。检查发布包后以 root 在暂存目录执行 `bash deploy/install.sh`。此安装脚本用于专用主机，运行前应检查服务名、账户和端口冲突。
+将所需的二进制文件、`deploy/` 和前端产物 `dist/` 放在受保护的发布目录。仅更新 Web 程序时可以省略 `dist/`，原页面将继续使用。部署脚本以 root 运行，服务使用受限的 nodehub 账户。首次安装需预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书及权限 0600 的 `admin.env`。其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为初始随机密码的 SHA-256 小写十六进制摘要。代理进程启动时移除 ADMIN_HASH，无需读取 TLS 证书。更新前备份 SQLite、独立订阅密钥、旧程序和服务单元。不要覆盖已有后台凭据。升级自动保留原组的计数方式、订阅和连接上限。

@@ -1,18 +1,16 @@
-# 服务仅运行分发后台和访客进程，不接触原有节点。
+# 仅承载 HTTPS、控制台与订阅。单独重启此服务不会停止访客代理。
 [Unit]
-Description=NodeHub distribution and guest service
-After=network-online.target
-Wants=network-online.target
+Description=NodeHub Web console and subscriptions
+After=network-online.target nodehub-engine.service
+Wants=network-online.target nodehub-engine.service
 
 [Service]
 User=nodehub
 Group=nodehub
 WorkingDirectory=/opt/nodehub
 EnvironmentFile=/etc/nodehub/admin.env
-ExecStart=/opt/nodehub/nodehub
+ExecStart=/opt/nodehub/nodehub-web
 StateDirectory=nodehub
-RuntimeDirectory=nodehub
-RuntimeDirectoryMode=0700
 StateDirectoryMode=0700
 Restart=always
 RestartSec=3
@@ -34,3 +32,4 @@ IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/
 
 [Install]
 WantedBy=multi-user.target
+Alias=nodehub-web.service

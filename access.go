@@ -74,6 +74,13 @@ func valid(in input) bool {
 // 列表中不返回可用于连接或兑换的令牌。
 func (h *hub) list(w http.ResponseWriter) {
 	guests := []guest{}
+	var current map[int64]slotCount
+	if h.remote != nil {
+		if err := h.remote.call("counts", controlInput{Action: "summary"}, &current); err != nil {
+			runtimeUnavailable(w)
+			return
+		}
+	}
 	events := []event{}
 	rows, err := h.db.Query("SELECT g.id,g.name,g.platform,g.mode,g.expires,g.quota,g.used,g.disabled,g.revoked,g.created,g.pin=''," + planColumns + " FROM guest g JOIN plans p ON g.id=p.uid ORDER BY g.id DESC")
 	must(err)
@@ -83,7 +90,11 @@ func (h *hub) list(w http.ResponseWriter) {
 		must(rows.Scan(append([]any{&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created, &g.CanScan}, g.Plan.fields()...)...))
 		if g.Quota == 0 {
 			g.ConnectionLimit = g.Plan.ConnectionLimit
-			g.Occupancy = h.meters.occupancy(g.ID)
+			if h.remote != nil {
+				g.Occupancy = current[g.ID]
+			} else {
+				g.Occupancy = h.meters.occupancy(g.ID)
+			}
 			g.Connections = g.Occupancy.Connections
 		}
 		guests = append(guests, g)
@@ -158,6 +169,9 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 
 // 撤销邀请不影响旧订阅，停用与重置则立即撤销订阅和已下载的节点凭据。
 func (h *hub) change(w http.ResponseWriter, p string, in input) {
+	if !h.flushRuntime(w) {
+		return
+	}
 	t, err := h.db.Begin()
 	must(err)
 	defer t.Rollback()
@@ -266,6 +280,9 @@ func (h *hub) direct(w http.ResponseWriter, r *http.Request) {
 
 // 网页和直扫共用原子兑换事务；HEAD 只验证可用性。
 func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string) {
+	if redeem && !h.flushRuntime(w) {
+		return
+	}
 	t, err := h.db.Begin()
 	must(err)
 	defer t.Rollback()
@@ -390,7 +407,7 @@ func (h *hub) download(w http.ResponseWriter, r *http.Request) {
 	must(err)
 	var p plan
 	must(h.db.QueryRow("SELECT "+planColumns+" FROM plans p WHERE uid=?", id).Scan(p.fields()...))
-	if p.State != "active" && p.State != "scheduled" || p.Until > 0 && p.Until <= time.Now().Unix() || h.meters.exhausted(id, p) {
+	if p.State != "active" && p.State != "scheduled" || p.Until > 0 && p.Until <= time.Now().Unix() || h.exhausted(id, p) {
 		fail(w, 403, "授权暂停、到期或流量用尽")
 		return
 	}

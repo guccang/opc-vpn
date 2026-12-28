@@ -2,32 +2,29 @@
 package main
 
 import (
-	"context"
 	stdcipher "crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"log"
 	_ "modernc.org/sqlite"
 	"net"
 	"net/http"
-	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
+const databasePath = "/var/lib/nodehub/nodehub.db"
+const controlPath = "/run/nodehub-engine/control.sock"
+
 type hub struct {
+	remote        *controlClient
+	activeUsers   map[int64]string
 	vault         stdcipher.AEAD
 	db            *sql.DB
 	origin, admin string
@@ -78,7 +75,17 @@ type input struct {
 
 // 邀请只存摘要。长期订阅使用摘要校验，并单独加密保存供管理员再次查看。
 func openHub(path, origin, admin string) *hub {
-	db, err := sql.Open("sqlite", path)
+	db := openDatabase(path)
+	return &hub{vault: openSubscriptionStore(db, path), db: db, origin: origin, admin: loadAdminPassword(db, admin), sessions: map[string]int64{}, tries: map[string]int{}}
+}
+
+// 两个进程通过 SQLite 串行提交，先取得写权限再读取，避免等待期间丢失另一进程提交的增量。
+func openDatabase(path string) *sql.DB {
+	dsn := path
+	if path != ":memory:" {
+		dsn += "?_txlock=immediate&_pragma=busy_timeout(5000)"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	must(err)
 	db.SetMaxOpenConns(1)
 	_, err = db.Exec(`
@@ -97,7 +104,7 @@ func openHub(path, origin, admin string) *hub {
  `)
 	must(err)
 	migratePlans(db)
-	return &hub{vault: openSubscriptionStore(db, path), db: db, origin: origin, admin: loadAdminPassword(db, admin), sessions: map[string]int64{}, tries: map[string]int{}}
+	return db
 }
 
 // 启动或事务异常交给上层统一处理，不向访问者返回内部细节。
@@ -231,13 +238,26 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: c.Name, Path: "/", Secure: true, HttpOnly: true, MaxAge: -1})
 		send(w, 200, true)
 	case "/api/list":
-		must(h.settle(time.Now().Unix(), false))
+		if !h.flushRuntime(w) {
+			return
+		}
+		if h.remote == nil {
+			must(h.settle(time.Now().Unix(), false))
+		}
 		h.list(w)
 	case "/api/manage":
 		h.manage(w, in)
 	case "/api/peers":
+		if h.remote != nil {
+			h.remote.forward(w, "peers", input{ID: in.ID, PeerID: in.PeerID, Action: in.Action})
+			return
+		}
 		h.peers(w, in)
 	case "/api/connections":
+		if h.remote != nil {
+			h.remote.forward(w, "counts", input{Action: in.Action})
+			return
+		}
 		if in.Action == "summary" {
 			send(w, 200, h.meters.summary())
 			return
@@ -255,71 +275,5 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.change(w, p, in)
 	default:
 		http.NotFound(w, r)
-	}
-}
-
-// 读取证书部署钩子原子替换的文件；续期无需重启节点。
-func certificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	b, e := os.ReadFile("/etc/nodehub/site.pem")
-	if e != nil {
-		return nil, e
-	}
-	cert, e := tls.X509KeyPair(b, b)
-	return &cert, e
-}
-
-// 由系统服务启动；不提供明文 HTTP 入口。
-func main() {
-	if len(os.Args) == 2 && os.Args[1] == "hash" {
-		p, err := io.ReadAll(io.LimitReader(os.Stdin, 256))
-		must(err)
-		fmt.Print(digest(strings.TrimSpace(string(p))))
-		return
-	}
-	host := os.Getenv("NODE_IP")
-	admin := os.Getenv("ADMIN_HASH")
-	if net.ParseIP(host).To4() == nil || len(admin) != 64 {
-		log.Fatal("启动参数不完整")
-	}
-	h := openHub("/var/lib/nodehub/nodehub.db", "https://"+host+":8443", admin)
-	e := newEngine(h.db, host)
-	e.meters = &h.meters
-	h.engine = e
-	must(h.settle(time.Now().Unix(), true))
-	if _, err := certificate(nil); err != nil {
-		log.Fatal("无法读取 HTTPS 证书")
-	}
-	s := &http.Server{Addr: "0.0.0.0:8443", Handler: h, ReadHeaderTimeout: 6 * time.Second, ReadTimeout: 12 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 40 * time.Second, MaxHeaderBytes: 16384,
-		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certificate}, ErrorLog: log.New(io.Discard, "", 0)}
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer cancel()
-	go func() {
-		if err := s.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Fatal(err)
-		}
-	}()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			stop, release := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = s.Shutdown(stop)
-			release()
-			h.mu.Lock()
-			e.stop()
-			must(h.settle(time.Now().Unix(), false))
-			e.stop()
-			h.mu.Unlock()
-			_ = h.db.Close()
-			return
-		case <-ticker.C:
-			h.mu.Lock()
-			err := h.settle(time.Now().Unix(), false)
-			h.mu.Unlock()
-			if err != nil {
-				log.Print("授权结算失败，保留增量并重试")
-			}
-		}
 	}
 }
