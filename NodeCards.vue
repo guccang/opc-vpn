@@ -39,7 +39,7 @@ const node = computed(() => props.nodes[index.value]);
       {{
         node.name
       }}
-      节点凭据，分享链接过期后依然可用。请勿公开，重置或停用授权后失效。
+      节点凭据，邀请过期后仍受时间和流量限制。请勿公开，重置或停用授权后失效。
     </p>
   </section>
 </template>

@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -17,9 +18,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -31,8 +34,10 @@ type hub struct {
 	tries         map[string]int
 	window        int64
 	engine        engine
+	meters        ledger
 }
 type guest struct {
+	Plan     plan   `json:"plan"`
 	ID       int64  `json:"id"`
 	Name     string `json:"name"`
 	Platform string `json:"platform"`
@@ -52,6 +57,9 @@ type event struct {
 	At     int64  `json:"at"`
 }
 type input struct {
+	Policy                                      *terms
+	Action                                      string
+	Amount, Revision                            int64
 	Name, Password, Code, Platform, Mode, Token string
 	Minutes, Quota                              int
 	ID                                          int64
@@ -77,6 +85,7 @@ func openHub(path, origin, admin string) *hub {
  CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT);
  `)
 	must(err)
+	migratePlans(db)
 	return &hub{db: db, origin: origin, admin: admin, sessions: map[string]int64{}, tries: map[string]int{}}
 }
 
@@ -209,7 +218,12 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.SetCookie(w, &http.Cookie{Name: c.Name, Path: "/", Secure: true, HttpOnly: true, MaxAge: -1})
 		send(w, 200, true)
 	case "/api/list":
+		must(h.settle(time.Now().Unix(), false))
 		h.list(w)
+	case "/api/manage":
+		h.manage(w, in)
+	case "/api/history":
+		h.history(w, in.ID)
 	case "/api/create":
 		h.create(w, in)
 	case "/api/scan":
@@ -245,15 +259,44 @@ func main() {
 		log.Fatal("启动参数不完整")
 	}
 	h := openHub("/var/lib/nodehub/nodehub.db", "https://"+host+":8443", admin)
-	h.engine = newEngine(h.db, host)
-	must(h.engine.sync(h.db))
+	e := newEngine(h.db, host)
+	e.meters = &h.meters
+	h.engine = e
+	must(h.settle(time.Now().Unix(), true))
 	if _, err := certificate(nil); err != nil {
 		log.Fatal("无法读取 HTTPS 证书")
 	}
 	s := &http.Server{Addr: "0.0.0.0:8443", Handler: h, ReadHeaderTimeout: 6 * time.Second, ReadTimeout: 12 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 40 * time.Second, MaxHeaderBytes: 16384,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certificate}, ErrorLog: log.New(io.Discard, "", 0)}
-	err := s.ListenAndServeTLS("", "")
-	if !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer cancel()
+	go func() {
+		if err := s.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatal(err)
+		}
+	}()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			stop, release := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = s.Shutdown(stop)
+			release()
+			h.mu.Lock()
+			e.stop()
+			must(h.settle(time.Now().Unix(), false))
+			e.stop()
+			h.mu.Unlock()
+			_ = h.db.Close()
+			return
+		case <-ticker.C:
+			h.mu.Lock()
+			err := h.settle(time.Now().Unix(), false)
+			h.mu.Unlock()
+			if err != nil {
+				log.Print("授权结算失败，保留增量并重试")
+			}
+		}
 	}
 }

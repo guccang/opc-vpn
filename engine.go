@@ -1,4 +1,4 @@
-// 独立访客进程只接收已兑换且未停用的用户，不读取所有者节点文件。
+// 访客引擎只接收已兑换且授权有效的用户，不读取所有者节点文件。
 package main
 
 import (
@@ -7,18 +7,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"net"
 	"net/url"
-	"os"
 	"os/exec"
 	"strings"
-	"time"
 )
 
 const binary = "/usr/local/bin/verge-sing-box"
-const cfg = "/run/nodehub/guest.json"
 const sni = "www.apple.com"
 const cipher = "2022-blake3-aes-256-gcm"
 
@@ -33,10 +28,11 @@ type engine interface {
 type keys struct{ Private, Public, Short, SS string }
 type service struct {
 	keys
-	host     string
-	child    *exec.Cmd
-	expected chan struct{}
-	done     chan struct{}
+	host                string
+	live                *guestBox
+	meters              *ledger
+	listen              string
+	realityPort, ssPort int
 }
 
 // 首次启动调用官方工具生成服务端密钥，后续重启保持不变。
@@ -68,37 +64,32 @@ func newEngine(db *sql.DB, host string) *service {
 	return e
 }
 
-// 服务重建前等候旧进程结束，保证停用后旧连接不会残留。
+// 停止旧引擎，解除监听并使未结束的连接失效。
 func (e *service) stop() {
-	if e.child != nil {
-		close(e.expected)
-		_ = e.child.Process.Kill()
-		<-e.done
-		e.child = nil
+	if e.live != nil {
+		e.live.stop()
+		e.live = nil
 	}
 }
 
-// 意外退出由 systemd 统一重启，避免后台错误显示已授权。
-func (e *service) watch(cmd *exec.Cmd, expected, done chan struct{}) {
-	_ = cmd.Wait()
-	close(done)
-	select {
-	case <-expected:
-		return
-	default:
-		os.Exit(2)
-	}
-}
-
-// 访客与所有者端口隔离；无已兑换用户时不开放访客端口。
+// 按有效授权构造独立访客引擎，生产环境沿用原端口。
 func (e *service) sync(r reader) error {
-	rows, err := r.Query("SELECT id,mode,uuid,psk FROM guest WHERE disabled=0 AND used>0 ORDER BY id")
+	rows, err := r.Query("SELECT g.id,mode,uuid,psk FROM guest g JOIN plans p ON g.id=p.uid WHERE g.disabled=0 AND g.used>0 AND p.state='active' ORDER BY g.id")
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	var v, s, ins []obj
-	var ports []string
+	listen, rp, sp := e.listen, e.realityPort, e.ssPort
+	if listen == "" {
+		listen = "0.0.0.0"
+	}
+	if rp == 0 {
+		rp = 9443
+	}
+	if sp == 0 {
+		sp = 8389
+	}
 	for rows.Next() {
 		var id int64
 		var mode, uid, key string
@@ -117,17 +108,14 @@ func (e *service) sync(r reader) error {
 		return err
 	}
 	if len(v) > 0 {
-		ports = append(ports, "9443")
-		ins = append(ins, obj{"type": "vless", "tag": "guest-vless", "listen": "0.0.0.0", "listen_port": 9443, "users": v,
+		ins = append(ins, obj{"type": "vless", "tag": "guest-vless", "listen": listen, "listen_port": rp, "users": v,
 			"tls": obj{"enabled": true, "server_name": sni, "reality": obj{"enabled": true, "handshake": obj{"server": sni, "server_port": 443}, "private_key": e.Private, "short_id": []string{e.Short}}}})
 	}
 	if len(s) > 0 {
-		ports = append(ports, "8389")
-		ins = append(ins, obj{"type": "shadowsocks", "tag": "guest-ss", "listen": "0.0.0.0", "listen_port": 8389, "method": cipher, "password": e.SS, "users": s})
+		ins = append(ins, obj{"type": "shadowsocks", "tag": "guest-ss", "listen": listen, "listen_port": sp, "method": cipher, "password": e.SS, "users": s})
 	}
 	if len(ins) == 0 {
 		e.stop()
-		_ = os.Remove(cfg)
 		return nil
 	}
 	config := obj{"log": obj{"disabled": true}, "inbounds": ins, "outbounds": []obj{{"type": "direct"}}, "route": obj{"rules": []obj{
@@ -137,38 +125,17 @@ func (e *service) sync(r reader) error {
 	if err != nil {
 		return err
 	}
-	if err = os.WriteFile(cfg, b, 0600); err != nil {
+	next, err := newGuestBox(b, e.meters)
+	if err != nil {
 		return err
 	}
-	if err = exec.Command(binary, "check", "-c", cfg).Run(); err != nil {
-		return errors.New("访客配置未通过检查")
-	}
 	e.stop()
-	cmd := exec.Command(binary, "run", "-c", cfg)
-	if err = cmd.Start(); err != nil {
+	if err = next.Start(); err != nil {
+		next.stop()
 		return err
 	}
-	e.child = cmd
-	e.expected = make(chan struct{})
-	e.done = make(chan struct{})
-	go e.watch(cmd, e.expected, e.done)
-	for i := 0; i < 35; i++ {
-		time.Sleep(60 * time.Millisecond)
-		ok := true
-		for _, port := range ports {
-			conn, err := net.DialTimeout("tcp", "127.0.0.1:"+port, 100*time.Millisecond)
-			if err != nil {
-				ok = false
-				break
-			}
-			conn.Close()
-		}
-		if ok {
-			return nil
-		}
-	}
-	e.stop()
-	return errors.New("访客服务启动超时")
+	e.live = next
+	return nil
 }
 
 // 为不同客户端输出订阅或本地文件；只下发该用户选择的线路。

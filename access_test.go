@@ -18,7 +18,7 @@ type fakeEngine struct {
 
 // 统计有效授权以验证停用效果。
 func (f *fakeEngine) sync(r reader) error {
-	rows, e := r.Query("SELECT COUNT(*) FROM guest WHERE used>0 AND disabled=0")
+	rows, e := r.Query("SELECT COUNT(*) FROM guest g JOIN plans p ON p.uid=g.id WHERE used>0 AND disabled=0 AND p.state='active'")
 	if e != nil {
 		return e
 	}

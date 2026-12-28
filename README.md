@@ -1,6 +1,6 @@
 # NodeHub
 
-NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 和 TypeScript 构建前端，Go 服务在 8443 直接提供 HTTPS，SQLite 保存邀请、授权、访客密钥和操作记录。管理地址为 `https://公网IPv4:8443/admin`，无需域名。
+NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 和 TypeScript 构建前端，Go 服务在 8443 直接提供 HTTPS，SQLite 保存邀请、授权、访客密钥、流量和操作记录。管理地址为 `https://公网IPv4:8443/admin`，无需域名。
 
 ## 分发给访客
 
@@ -17,7 +17,20 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 | 重置 | 旧邀请失效，发新邀请 | 旧订阅失效 | 原凭据失效 |
 | 停用 | 失效 | 失效 | 原凭据失效 |
 
-个人订阅没有自动到期时间或用量上限，可反复刷新。链接持有人可以复制配置。下载限制仅作用于领取页的文件接口，无法阻止已获授权的人转发订阅或保存配置。若泄露请重置或停用。不同访客的授权相互独立。
+已领取的订阅和配置还受使用授权限制。链接持有人可以复制配置。下载限制仅作用于领取页的文件接口，无法阻止已获授权的人转发订阅或保存配置。若泄露请重置或停用。不同访客的授权相互独立。
+
+## 使用期限与流量
+
+创建分享时，在「使用授权」设置使用条件。已有用户在「授权管理 → 管理 → 修改限制」调整。升级保留旧邀请、个人订阅及节点凭据，所有旧用户默认为永久、不限流量。用量从新版本启用时开始。新的分享也默认永久、不限流量。
+
+- **时间**　首次兑换起算的天数仅在首次领取时开始，兑换多个设备或重置凭据不会重新计时。可选 1、7、30、90 天、自定义天数、指定截止日期或永久。选择指定生效日期允许提前领取，到达指定时间才可连接。输入和显示使用本机时区。
+- **配额**　可选 1、10、50、100 GB、自定义或不限。按十进制计算，1 GB 等于 10 亿字节。同一访客两条线路和多台设备合计，上传与下载均计入。按代理转发的数据计量，不包含代理握手和外层封装等开销，数值与云主机网卡统计可能不同。
+- **流量重置**　默认不重置。每月重置按北京时间每月 1 日 00:00 清零。每 30 天重置按指定起算时间或首次激活时刻滚动。更改重置周期保留本期用量。
+- **用量概览**　查看上行、下行、剩余流量、最近连接、授权到期、下次重置。主列表前台可见时每 15 秒刷新。历史页按北京时间展示最近 90 个有流量的日期和全部累计，不记录访问地址。清零本期不会删除历史。
+- **调整与恢复**　到期、超额、手动暂停会阻断个人订阅、继续领取和实际线路，包含已下载的配置。追加额度永久增加每期总量。续期从原到期日顺延，已过期时从当前时刻起算。满足全部条件后原配置自动可用，无需重新分发。永久或不限量用户可先在「修改限制」选择具体日期或配额。
+- **暂停与停用**　暂停不冻结时间，续期和追加额度不会解除手动暂停。恢复仅解除手动暂停。永久停用会撤销授权与凭据，无法恢复。撤销分享只关闭领取入口。
+
+例如创建一个 10 分钟内可领取 1 次、首次兑换后 30 天有效、总量 10 GB 的访客，应选择「使用期限 30 天」「流量配额 10 GB」「不重置」。如果改为每月重置，跨月后会获得新一期的额度。
 
 ## 客户端
 
@@ -37,7 +50,8 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 ## 运行边界
 
 - 原有个人代理服务独立运行。NodeHub 不读取原有节点的配置，不占用 443 和 8388。
-- 有已激活的访客时，独立 sing-box 子进程按需监听 9443/TCP 与 8389/TCP、UDP。变更有效用户集合会重建访客进程，其他访客可能需短暂重连。最后一份授权取消后关闭访客监听。
+- NodeHub 集成 sing-box 1.14.11 的访客引擎，按需监听 9443/TCP 与 8389/TCP、UDP，无需统计端口。只有有效访客加入引擎。有效用户集合变化时会重建访客引擎，其他访客可能需短暂重连。全部用户失效后关闭监听。订阅通过 `Subscription-Userinfo` 响应头附带配额信息。
+- 传输时按已认证用户检查剩余额度和到期时间，下载并发写入先预留再结算。每秒检查一次生效、到期及重置，并将增量写入 SQLite。正常退出会尝试结清。异常断电或进程崩溃可能丢失末次落盘后的增量。
 - 8443/TCP 使用 Let's Encrypt 公网 IP 证书。Certbot standalone 续期时需要公网 80/TCP 可达。续期钩子将证书和私钥原子替换至 `/etc/nodehub/site.pem`，新 TLS 连接自动加载。检查定时器用 `systemctl list-timers --all | grep certbot`。
 - 管理会话 8 小时有效，使用 Secure、HttpOnly、SameSite=Strict Cookie。登录和兑换有限速。站点应保持直连 HTTPS，不要在上游记录订阅请求路径。管理会话在服务重启后失效。
 - `/var/lib/nodehub/nodehub.db` 包含敏感节点凭据。请用 SQLite 在线备份或停机备份，并限制访问权限。删除数据库将导致所有访客授权失效。管理密码摘要位于 `/etc/nodehub/admin.env`。只使用高熵随机管理密码。
@@ -53,7 +67,22 @@ npm ci
 npm run build
 
 # 只运行分发和授权相关测试
-go test -run '^(TestInviteLifecycle|TestAndroidDirect|TestClientShare|TestClientSingleMode)$' .
+go test -tags=with_utls -run '^(TestInviteLifecycle|TestAndroidDirect|TestClientShare|TestClientSingleMode|TestPlan.*|TestTraffic.*)
+
+# 交叉编译服务端
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags=with_utls -trimpath -ldflags="-s -w" -o build/nodehub .
+```
+
+发布时在受保护的暂存目录放置 `build/nodehub`、`dist/`、`deploy/`。初次部署需要预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书和暂存目录下权限 0600 的 `admin.env`，其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为随机管理密码的 SHA-256 小写十六进制摘要。更新前请备份 SQLite 与旧版本，沿用现有后台凭据。新版启动时自动新增 plans 和 daily 两张表。旧版本无法执行新授权限制，启用限制后请避免直接切回旧程序。检查发布包后以 root 在暂存目录执行 `bash deploy/install.sh`。此安装脚本用于专用主机，运行前应检查服务名、账户和端口冲突。 .
+
+# Linux 隔离验收，只占用回环端口 33578 到 33581，需可访问公共 HTTPS 和 DNS
+go test -tags=with_utls,integration -run '^TestMeteredGuestRoutes
+
+# 交叉编译服务端
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o build/nodehub .
+```
+
+发布时在受保护的暂存目录放置 `build/nodehub`、`dist/`、`deploy/`。初次部署需要预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书和暂存目录下权限 0600 的 `admin.env`，其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为随机管理密码的 SHA-256 小写十六进制摘要。更新时沿用现有后台凭据。检查发布包后以 root 在暂存目录执行 `bash deploy/install.sh`。此安装脚本用于专用主机，运行前应检查服务名、账户和端口冲突。 -count=1 .
 
 # 交叉编译服务端
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o build/nodehub .

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"github.com/google/uuid"
 	"github.com/skip2/go-qrcode"
 	"net/http"
@@ -61,12 +62,12 @@ func valid(in input) bool {
 func (h *hub) list(w http.ResponseWriter) {
 	guests := []guest{}
 	events := []event{}
-	rows, err := h.db.Query("SELECT id,name,platform,mode,expires,quota,used,disabled,revoked,created,pin='' FROM guest ORDER BY id DESC")
+	rows, err := h.db.Query("SELECT g.id,g.name,g.platform,g.mode,g.expires,g.quota,g.used,g.disabled,g.revoked,g.created,g.pin=''," + planColumns + " FROM guest g JOIN plans p ON g.id=p.uid ORDER BY g.id DESC")
 	must(err)
 	defer rows.Close()
 	for rows.Next() {
 		var g guest
-		must(rows.Scan(&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created, &g.CanScan))
+		must(rows.Scan(append([]any{&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created, &g.CanScan}, g.Plan.fields()...)...))
 		guests = append(guests, g)
 	}
 	must(rows.Err())
@@ -97,6 +98,14 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 	}
 	token := rand.Text() + rand.Text()
 	now := time.Now().Unix()
+	v := terms{}
+	if in.Policy != nil {
+		v = *in.Policy
+	}
+	if err := v.validate(0, now, true); err != nil {
+		fail(w, 400, err.Error())
+		return
+	}
 	expires := now + int64(in.Minutes)*60
 	t, err := h.db.Begin()
 	must(err)
@@ -105,25 +114,11 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 	must(err)
 	id, err := r.LastInsertId()
 	must(err)
+	_, err = t.Exec("INSERT INTO plans(uid,days,starts,until_at,cap,cycle) VALUES(?,?,?,?,?,?)", id, v.Days, v.Starts, v.Until, v.Cap, v.Reset)
+	must(err)
 	record(t, id, "创建分享", in.Platform)
 	must(t.Commit())
 	h.invitation(w, token, in.Platform, in.Code, expires)
-}
-
-// 同步访客服务成功后才提交事务；故障时恢复数据库对应的配置。
-func (h *hub) finish(t *sql.Tx, changed bool) error {
-	if changed {
-		if err := h.engine.sync(t); err != nil {
-			t.Rollback()
-			must(h.engine.sync(h.db))
-			return err
-		}
-	}
-	err := t.Commit()
-	if err != nil && changed {
-		must(h.engine.sync(h.db))
-	}
-	return err
 }
 
 // 撤销邀请不影响旧订阅，停用与重置则立即撤销订阅和已下载的节点凭据。
@@ -169,7 +164,7 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 		must(err)
 	}
 	record(t, in.ID, kind, "")
-	must(h.finish(t, used > 0 && p != "/api/revoke"))
+	must(h.reconcile(t, time.Now().Unix(), false, nil))
 	if token != "" {
 		h.invitation(w, token, platform, in.Code, exp)
 		return
@@ -193,6 +188,10 @@ func (h *hub) resendScan(w http.ResponseWriter, id int64) {
 	must(err)
 	if !allowDirect(platform, pin) {
 		fail(w, 403, "此邀请需从网页领取")
+		return
+	}
+	if _, ok := h.entitled(t, id); !ok {
+		fail(w, 403, "请先恢复授权或补充额度")
 		return
 	}
 	token := rand.Text() + rand.Text()
@@ -251,6 +250,11 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 		return
 	}
 	must(err)
+	policy, allowed := h.entitled(t, id)
+	if !allowed {
+		fail(w, 403, "授权暂停、已到期或流量已用完，请联系分享人")
+		return
+	}
 	if direct != "" {
 		if !allowDirect(platform, pin) || (platform != "auto" && platform != in.Platform) {
 			fail(w, 403, "请检查指定客户端或使用网页领取")
@@ -263,7 +267,7 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 		}
 	}
 	if !redeem {
-		send(w, 200, map[string]any{"expires": exp, "remaining": quota - used, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix()})
+		send(w, 200, map[string]any{"expires": exp, "remaining": quota - used, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix(), "policy": policy.terms})
 		return
 	}
 	if !platforms[in.Platform] || in.Platform == "auto" || (platform != "auto" && platform != in.Platform) {
@@ -303,7 +307,15 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 		must(err)
 	}
 	record(t, id, kind, in.Platform)
-	must(h.finish(t, used == 0))
+	err = h.commitPlans(t, time.Now().Unix(), false, nil, id)
+	var invalid policyError
+	if errors.As(err, &invalid) {
+		fail(w, 403, string(invalid))
+		return
+	}
+	must(err)
+	must(h.db.QueryRow("SELECT "+planColumns+" FROM plans p WHERE uid=?", id).Scan(policy.fields()...))
+	policy.headers(w)
 	url := h.origin + "/sub/" + token
 	if direct != "" {
 		if !persistent {
@@ -320,7 +332,8 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 		return
 	}
 	out := delivery(in.Platform, url)
-	out["expires"] = 0
+	out["expires"] = policy.Until
+	out["policy"] = policy.terms
 	if in.Platform == generic {
 		data, _ := h.engine.profile(generic, mode, uid, psk, true, "")
 		out["nodes"] = nodeCards(data)
@@ -339,6 +352,13 @@ func (h *hub) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	must(err)
+	var p plan
+	must(h.db.QueryRow("SELECT "+planColumns+" FROM plans p WHERE uid=?", id).Scan(p.fields()...))
+	if p.State != "active" && p.State != "scheduled" || p.Until > 0 && p.Until <= time.Now().Unix() || h.meters.exhausted(id, p) {
+		fail(w, 403, "授权暂停、到期或流量用尽")
+		return
+	}
+	p.headers(w)
 	data, name := h.engine.profile(client, mode, uid, key, r.URL.Query().Has("download"), "")
 	// 每次兑换可从领取页下载一份文件，后续客户端订阅刷新不受此限制。
 	if r.Method == "GET" && r.URL.Query().Has("download") {

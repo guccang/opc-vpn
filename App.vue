@@ -8,11 +8,25 @@ import {
   guide,
   linkGuide,
 } from "./clients";
+import PlanFields from "./PlanFields.vue";
+import PlanManager from "./PlanManager.vue";
+import {
+  draft,
+  at,
+  bytes,
+  states,
+  remaining,
+  percent,
+  describe,
+  type Usage,
+} from "./plans";
 import ClientPicker from "./ClientPicker.vue";
 import NodeCards from "./NodeCards.vue";
 import { ref, reactive, computed, onMounted } from "vue";
 import {
   Network,
+  CirclePause,
+  CalendarClock,
   Users,
   Plus,
   Copy,
@@ -67,7 +81,9 @@ const guests = ref<any[]>([]),
   info = ref<any>({}),
   client = ref(""),
   code = ref("");
+const usage = ref<Usage>({ total: { up: 0, down: 0 }, days: [] });
 const form = reactive({
+  policy: draft(),
   name: "",
   minutes: 10,
   quota: 1,
@@ -97,7 +113,9 @@ const shareText = computed(() => {
     (scan.value ? clients[format.value] : "网页领取") +
     "\n" +
     how +
-    "\n有效期至 " +
+    "\n使用授权 · " +
+    describe(form.policy) +
+    "\n邀请有效期至 " +
     until +
     "\n" +
     shareURL.value
@@ -223,10 +241,17 @@ function status(g: any) {
       ? "已领完"
       : g.expires <= now.value
         ? "已过期"
-        : "可兑换";
+        : blocked(g)
+          ? "受限"
+          : "可兑换";
 }
+// 受限用户无法继续领取，分享本身的有效期仍保留。
+function blocked(g: any) {
+  return ["paused", "expired", "exhausted"].includes(g.plan.state);
+}
+const blockedCount = computed(() => guests.value.filter(blocked).length);
 const active = computed(
-  () => guests.value.filter((g) => !g.disabled && g.used > 0).length,
+  () => guests.value.filter((g) => g.plan.state === "active").length,
 );
 const openCount = computed(
   () => guests.value.filter((g) => status(g) === "可兑换").length,
@@ -242,13 +267,48 @@ function open(action: string, g: any = null) {
   error.value = "";
   result.value = {};
   modal.value = action;
+  toast.value = "";
   Object.assign(form, {
     name: g?.name || "",
+    policy: draft(g?.plan),
     minutes: 10,
     quota: 1,
     platform: g?.platform || "auto",
     mode: g?.mode || "both",
     code: "",
+  });
+}
+// 在管理员停留列表时更新用量，避免覆盖正在编辑的草稿。
+setInterval(() => {
+  if (
+    !document.hidden &&
+    page.value === "admin" &&
+    !modal.value &&
+    tab.value === "授权管理" &&
+    !busy.value
+  )
+    run(refresh);
+}, 15000);
+// 首次打开以及变更后都获取最新历史和授权版本。
+async function details(id: number) {
+  await refresh();
+  target.value = guests.value.find((g) => g.id === id);
+  if (!target.value) throw Error("未找到访客");
+  usage.value = await api("history", { id });
+  modal.value = "manage";
+}
+// 单独加载管理窗口，无需获取访客的私人链接。
+function manage(g: any) {
+  toast.value = "";
+  run(() => details(g.id));
+}
+// 管理请求带当前版本，防止与另一台设备的管理操作冲突。
+function updatePlan(data: Record<string, unknown>) {
+  run(async () => {
+    const id = target.value.id;
+    await api("manage", { ...data, id, revision: target.value.plan.revision });
+    await details(id);
+    notice("已更新授权 · " + states[target.value.plan.state]);
   });
 }
 // 关闭后不在普通管理列表回显私人链接。
@@ -287,6 +347,7 @@ function resend(g: any) {
     const data = await api("scan", { id: g.id });
     Object.assign(form, {
       name: g.name,
+      policy: draft(g.plan),
       quota: data.remaining,
       code: "",
       platform: g.platform,
@@ -452,6 +513,7 @@ const labels: Record<string, string> = {
         <form v-if="page === 'claim'" @submit.prevent="claim">
           <h2>领取个人订阅</h2>
           <p>{{ modes[info.mode] }} · 还可兑换 {{ info.remaining }} 次</p>
+          <p class="policy-note">{{ describe(info.policy) }}</p>
           <div class="hint">
             <Clock3 />邀请剩余时间 <b>{{ left(info.expires) }}</b>
           </div>
@@ -481,6 +543,7 @@ const labels: Record<string, string> = {
         <template v-if="page === 'done'">
           <h2>订阅已就绪</h2>
           <p>{{ clients[client] }} · 仅供本人使用</p>
+          <p class="policy-note">{{ describe(result.policy) }}</p>
           <div class="qr share-qr" v-if="!result.nodes">
             <img :src="result.qr" alt="个人订阅二维码" />
           </div>
@@ -523,7 +586,7 @@ const labels: Record<string, string> = {
               client === "android"
                 ? "Clash Meta → 配置 → ＋ → 从 URL 导入。"
                 : guide[client] + "。"
-            }}请在离开前保存订阅地址。分享过期后仍可更新，管理员停用或重置授权后失效。
+            }}请在离开前保存订阅地址。邀请过期后仍可在授权有效期内使用。到期、超额或暂停后请联系分享人。
           </p>
         </template>
       </section>
@@ -541,7 +604,7 @@ const labels: Record<string, string> = {
       <section class="heading">
         <div>
           <h1>节点分发</h1>
-          <p>管理临时分享、个人订阅和访客权限。</p>
+          <p>管理临时邀请、授权期限与流量配额。</p>
         </div>
         <button class="primary" @click="open('create')">
           <Plus />创建分享
@@ -552,7 +615,8 @@ const labels: Record<string, string> = {
           v-for="(m, i) in [
             { n: '访客总数', v: guests.length, icon: Users },
             { n: '可兑换链接', v: openCount, icon: Link2 },
-            { n: '已授权访客', v: active, icon: ShieldCheck },
+            { n: '使用中', v: active, icon: ShieldCheck },
+            { n: '受限访客', v: blockedCount, icon: CirclePause },
           ]"
           :key="i"
         >
@@ -597,61 +661,105 @@ const labels: Record<string, string> = {
               <Plus />创建分享
             </button>
           </div>
-          <div v-else class="scroll">
-            <table>
+          <div v-else class="scroll guest-scroll">
+            <table class="guest-table">
               <thead>
                 <tr>
                   <th>访客 / 客户端</th>
                   <th>授权状态</th>
-                  <th>分享状态</th>
-                  <th>已兑换</th>
-                  <th>链接到期</th>
+                  <th>本期流量</th>
+                  <th>使用期限</th>
+                  <th>邀请 / 已兑换</th>
                   <th>操作</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="g in filtered" :key="g.id">
-                  <td>
+                  <td class="who">
                     <strong>{{ g.name }}</strong><small
                       >{{ clients[g.platform] }} · {{ modes[g.mode] }}</small
                     >
                   </td>
-                  <td>
+                  <td class="state-cell">
                     <span
                       class="badge"
-                      :class="{ good: g.used && !g.disabled }"
-                      >{{
-                        g.disabled ? "已停用" : g.used ? "使用中" : "未激活"
-                      }}</span
+                      :class="{
+                        good: g.plan.state === 'active',
+                        stop: blocked(g),
+                      }"
+                      >{{ states[g.plan.state] }}</span
+                    >
+                    <small
+                      v-if="g.plan.state === 'active' && percent(g.plan) >= 90"
+                      class="low-text"
+                      >即将用尽</small
                     >
                   </td>
-                  <td>{{ status(g) }}</td>
-                  <td>{{ g.used }} / {{ g.quota }}</td>
-                  <td>{{ date(g.expires) }}</td>
-                  <td>
-                    <div v-if="!g.disabled" class="row">
-                      <button
-                        v-if="g.canScan && status(g) === '可兑换'"
-                        class="link"
-                        :disabled="busy"
-                        @click="resend(g)"
-                        title="沿用剩余次数，替换上次补发的导入码"
+                  <td class="traffic-cell" data-label="本期流量">
+                    <div>
+                      {{ bytes(g.plan.up + g.plan.down) }}
+                      <span class="muted"
+                        >/ {{ g.plan.cap ? bytes(g.plan.cap) : "不限" }}</span
                       >
-                        补发导入码
-                      </button>
-                      <button
-                        v-if="!g.revoked && g.expires > now"
-                        class="link"
-                        @click="open('revoke', g)"
-                      >
-                        撤销分享</button
-                      ><button class="link" @click="open('replace', g)">
-                        重置</button
-                      ><button class="link red" @click="open('disable', g)">
-                        停用
-                      </button>
+                      <progress
+                        v-if="g.plan.cap"
+                        :value="percent(g.plan)"
+                        max="100"
+                        :class="{ low: percent(g.plan) >= 90 }"
+                        aria-label="已用比例"
+                      ></progress>
+                      <small v-else>{{
+                        g.plan.nextReset
+                          ? date(g.plan.nextReset) + " 重置"
+                          : "上传 + 下载"
+                      }}</small>
                     </div>
-                    <span v-else>—</span>
+                  </td>
+                  <td class="time-cell" data-label="使用期限">
+                    <div>
+                      {{ remaining(g.plan, now)
+                      }}<small v-if="g.plan.starts > now"
+                        >{{ at(g.plan.starts) }} 生效</small
+                      ><small v-else-if="g.plan.until">{{
+                        at(g.plan.until)
+                      }}</small>
+                    </div>
+                  </td>
+                  <td class="invite-cell" data-label="邀请 / 已兑换">
+                    <div>
+                      {{ status(g) }} · {{ g.used }} / {{ g.quota
+                      }}<small>{{ date(g.expires) }} 到期</small>
+                    </div>
+                  </td>
+                  <td class="guest-actions">
+                    <button
+                      class="manage-open"
+                      :disabled="busy"
+                      @click="manage(g)"
+                    >
+                      {{ g.disabled ? "查看记录" : "管理" }}
+                    </button>
+                    <button
+                      v-if="g.canScan && status(g) === '可兑换'"
+                      class="link"
+                      :disabled="busy"
+                      @click="resend(g)"
+                      title="沿用剩余次数，替换上次补发的导入码"
+                    >
+                      补发导入码
+                    </button>
+                    <button
+                      v-if="
+                        !g.disabled &&
+                        !g.revoked &&
+                        g.expires > now &&
+                        g.used < g.quota
+                      "
+                      class="link"
+                      @click="open('revoke', g)"
+                    >
+                      撤销分享
+                    </button>
                   </td>
                 </tr>
               </tbody>
@@ -688,15 +796,33 @@ const labels: Record<string, string> = {
       <footer>
         <ShieldCheck />{{
           tab === "授权管理"
-            ? "撤销分享只关闭兑换入口。停用会同时注销订阅和已下载的节点凭据。"
+            ? "每 15 秒刷新用量。邀请到期只关闭领取入口。使用期限和流量配额适用于已导入的节点。"
             : "显示最近 200 条记录，时间按本机时区显示。"
         }}
       </footer>
     </main>
-    <div v-if="modal" class="shade">
+    <div v-if="modal" class="shade" :key="modal">
+      <PlanManager
+        v-if="modal === 'manage'"
+        :key="target.plan.revision"
+        :name="target.name"
+        :plan="target.plan"
+        :usage="usage"
+        :busy="busy"
+        :error="error"
+        :now="now"
+        @close="close"
+        @other="open($event, target)"
+        @send="updatePlan"
+        @reset-error="error = ''"
+      />
       <form
+        v-else
         class="dialog"
-        :class="{ 'client-dialog': modal === 'create' || modal === 'result' }"
+        :class="{
+          'client-dialog': modal === 'create' || modal === 'result',
+          'create-dialog': modal === 'create',
+        }"
         @submit.prevent="submit"
         role="dialog"
         aria-modal="true"
@@ -717,6 +843,7 @@ const labels: Record<string, string> = {
             发给 {{ form.name }} · 剩余 {{ left(result.expires) }} ·
             {{ form.quota }} 次兑换
           </p>
+          <p class="policy-note">{{ describe(form.policy) }}</p>
           <div v-if="current && result.webQR" class="segments share-tabs">
             <button
               type="button"
@@ -857,90 +984,100 @@ const labels: Record<string, string> = {
         </template>
         <template v-else>
           <template v-if="modal === 'create' || modal === 'replace'">
-            <template v-if="modal === 'create'">
-              <label>访客备注</label
-              ><input
-                required
-                v-model.trim="form.name"
-                maxlength="48"
-                placeholder="例如，家人的手机"
-                autofocus
-              />
-              <label>设备与客户端</label>
-              <ClientPicker v-model="form.platform" auto />
-              <label>分配线路</label>
-              <div class="segments">
-                <button
-                  type="button"
-                  v-for="(n, m) in modes"
-                  :class="{ chosen: form.mode === m }"
-                  @click="form.mode = m"
-                  :key="m"
-                >
-                  {{ n }}
-                </button>
-              </div>
-            </template>
-            <p v-else class="warning">
-              重置「{{
-                target.name
-              }}」将立即注销旧邀请、订阅和节点凭据，并生成新邀请。
-            </p>
-            <div class="pair">
+            <div :class="{ 'create-layout': modal === 'create' }">
               <div>
-                <label>有效期（分钟）</label
-                ><input
-                  type="number"
-                  min="1"
-                  max="10080"
-                  required
-                  v-model.number="form.minutes"
-                />
+                <template v-if="modal === 'create'">
+                  <label>访客备注</label
+                  ><input
+                    required
+                    v-model.trim="form.name"
+                    maxlength="48"
+                    placeholder="例如，家人的手机"
+                    autofocus
+                  />
+                  <label>设备与客户端</label>
+                  <ClientPicker v-model="form.platform" auto />
+                  <label>分配线路</label>
+                  <div class="segments">
+                    <button
+                      type="button"
+                      v-for="(n, m) in modes"
+                      :class="{ chosen: form.mode === m }"
+                      @click="form.mode = m"
+                      :key="m"
+                    >
+                      {{ n }}
+                    </button>
+                  </div>
+                </template>
+                <p v-else class="warning">
+                  重置「{{
+                    target.name
+                  }}」将立即注销旧邀请、订阅和节点凭据，并生成新邀请。原使用期限和已用流量保留。
+                </p>
+                <div class="pair">
+                  <div>
+                    <label>邀请有效期（分钟）</label
+                    ><input
+                      type="number"
+                      min="1"
+                      max="10080"
+                      required
+                      v-model.number="form.minutes"
+                    />
+                  </div>
+                  <div>
+                    <label>可兑换次数</label
+                    ><input
+                      type="number"
+                      min="1"
+                      max="10"
+                      required
+                      v-model.number="form.quota"
+                    />
+                  </div>
+                </div>
+                <div class="presets">
+                  <button
+                    type="button"
+                    v-for="(v, k) of {
+                      '10 分钟': 10,
+                      '1 小时': 60,
+                      '24 小时': 1440,
+                    }"
+                    @click="form.minutes = v"
+                    :key="k"
+                  >
+                    {{ k }}
+                  </button>
+                </div>
               </div>
               <div>
-                <label>可兑换次数</label
-                ><input
-                  type="number"
-                  min="1"
-                  max="10"
-                  required
-                  v-model.number="form.quota"
-                />
+                <section v-if="modal === 'create'" class="new-plan">
+                  <h3><CalendarClock />使用授权</h3>
+                  <PlanFields v-model="form.policy" />
+                </section>
+                <label>提取码（可选）</label>
+                <div class="field">
+                  <input
+                    inputmode="numeric"
+                    maxlength="6"
+                    pattern="[0-9]{6}"
+                    v-model="form.code"
+                    placeholder="留空或输入六位数字"
+                  /><button type="button" class="link" @click="makeCode">
+                    随机生成
+                  </button>
+                </div>
+                <p class="minor">
+                  {{
+                    form.code
+                      ? "已设置提取码，仅可通过网页验证领取。"
+                      : "直接导入和网页领取共用次数。需要长期订阅时，建议发网页领取码。"
+                  }}每位访客请单独创建分享。授权生效或中断时，其他访客可能短暂重连。
+                </p>
               </div>
             </div>
-            <div class="presets">
-              <button
-                type="button"
-                v-for="(v, k) of {
-                  '10 分钟': 10,
-                  '1 小时': 60,
-                  '24 小时': 1440,
-                }"
-                @click="form.minutes = v"
-                :key="k"
-              >
-                {{ k }}
-              </button>
-            </div>
-            <label>提取码（可选）</label>
-            <div class="field">
-              <input
-                inputmode="numeric"
-                maxlength="6"
-                pattern="[0-9]{6}"
-                v-model="form.code"
-                placeholder="留空或输入六位数字"
-              /><button type="button" class="link" @click="makeCode">
-                随机生成
-              </button>
-            </div>
-            <p class="minor">
-              {{
-                form.code
-                  ? "已设置提取码，仅可通过网页验证领取。"
-                  : "直接导入和网页领取共用次数。需要长期订阅时，建议发网页领取码。"
-              }}每位访客请单独创建分享。变更授权可能导致短暂重连。
-            </p>
           </template>
           <p class="warning" v-else>
             {{
