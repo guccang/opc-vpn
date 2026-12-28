@@ -67,25 +67,13 @@ npm ci
 npm run build
 
 # 只运行分发和授权相关测试
-go test -tags=with_utls -run '^(TestInviteLifecycle|TestAndroidDirect|TestClientShare|TestClientSingleMode|TestPlan.*|TestTraffic.*)
+go test -tags=with_utls -run '^(TestInviteLifecycle|TestAndroidDirect|TestClientShare|TestClientSingleMode|TestPlan.*|TestTraffic.*)$' .
+
+# Linux 隔离验收，只占用回环端口 33578 到 33581，需可访问公共 HTTPS 和 DNS
+go test -tags=with_utls,integration -run '^TestMeteredGuestRoutes$' -count=1 .
 
 # 交叉编译服务端
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -tags=with_utls -trimpath -ldflags="-s -w" -o build/nodehub .
 ```
 
-发布时在受保护的暂存目录放置 `build/nodehub`、`dist/`、`deploy/`。初次部署需要预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书和暂存目录下权限 0600 的 `admin.env`，其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为随机管理密码的 SHA-256 小写十六进制摘要。更新前请备份 SQLite 与旧版本，沿用现有后台凭据。新版启动时自动新增 plans 和 daily 两张表。旧版本无法执行新授权限制，启用限制后请避免直接切回旧程序。检查发布包后以 root 在暂存目录执行 `bash deploy/install.sh`。此安装脚本用于专用主机，运行前应检查服务名、账户和端口冲突。 .
-
-# Linux 隔离验收，只占用回环端口 33578 到 33581，需可访问公共 HTTPS 和 DNS
-go test -tags=with_utls,integration -run '^TestMeteredGuestRoutes
-
-# 交叉编译服务端
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o build/nodehub .
-```
-
-发布时在受保护的暂存目录放置 `build/nodehub`、`dist/`、`deploy/`。初次部署需要预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书和暂存目录下权限 0600 的 `admin.env`，其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为随机管理密码的 SHA-256 小写十六进制摘要。更新时沿用现有后台凭据。检查发布包后以 root 在暂存目录执行 `bash deploy/install.sh`。此安装脚本用于专用主机，运行前应检查服务名、账户和端口冲突。 -count=1 .
-
-# 交叉编译服务端
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o build/nodehub .
-```
-
-发布时在受保护的暂存目录放置 `build/nodehub`、`dist/`、`deploy/`。初次部署需要预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书和暂存目录下权限 0600 的 `admin.env`，其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为随机管理密码的 SHA-256 小写十六进制摘要。更新时沿用现有后台凭据。检查发布包后以 root 在暂存目录执行 `bash deploy/install.sh`。此安装脚本用于专用主机，运行前应检查服务名、账户和端口冲突。
+发布时在受保护的暂存目录放置 `build/nodehub`、`dist/`、`deploy/`。初次部署需要预置支持 Reality 的 `/usr/local/bin/verge-sing-box`、已签发的 IP 证书和暂存目录下权限 0600 的 `admin.env`，其中 NODE_IP 为公网 IPv4，ADMIN_HASH 为随机管理密码的 SHA-256 小写十六进制摘要。更新前请备份 SQLite 与旧版本，沿用现有后台凭据。新版启动时自动新增 plans 和 daily 两张表。旧版本无法执行新授权限制，启用限制后请避免直接切回旧程序。检查发布包后以 root 在暂存目录执行 `bash deploy/install.sh`。此安装脚本用于专用主机，运行前应检查服务名、账户和端口冲突。
