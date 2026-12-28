@@ -37,18 +37,20 @@ type hub struct {
 	meters        ledger
 }
 type guest struct {
-	Plan     plan   `json:"plan"`
-	ID       int64  `json:"id"`
-	Name     string `json:"name"`
-	Platform string `json:"platform"`
-	Mode     string `json:"mode"`
-	Expires  int64  `json:"expires"`
-	Quota    int    `json:"quota"`
-	Used     int    `json:"used"`
-	Disabled bool   `json:"disabled"`
-	Revoked  bool   `json:"revoked"`
-	Created  int64  `json:"created"`
-	CanScan  bool   `json:"canScan"`
+	Connections     int    `json:"connections"`
+	ConnectionLimit int    `json:"connectionLimit"`
+	Plan            plan   `json:"plan"`
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	Platform        string `json:"platform"`
+	Mode            string `json:"mode"`
+	Expires         int64  `json:"expires"`
+	Quota           int    `json:"quota"`
+	Used            int    `json:"used"`
+	Disabled        bool   `json:"disabled"`
+	Revoked         bool   `json:"revoked"`
+	Created         int64  `json:"created"`
+	CanScan         bool   `json:"canScan"`
 }
 type event struct {
 	Name   string `json:"name"`
@@ -57,6 +59,7 @@ type event struct {
 	At     int64  `json:"at"`
 }
 type input struct {
+	Shared                                      bool
 	Policy                                      *terms
 	Action                                      string
 	Amount, Revision                            int64
@@ -200,7 +203,7 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(w, 200, true)
 		return
 	case "/api/info", "/api/redeem":
-		if h.limited("public"+ip, 100) {
+		if h.limited("public"+ip, 100) && !h.bulkAllowed(ip, in.Token) {
 			fail(w, 429, "访问频繁，请稍后再试")
 			return
 		}
@@ -222,6 +225,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.list(w)
 	case "/api/manage":
 		h.manage(w, in)
+	case "/api/connections":
+		send(w, 200, h.meters.sharedCounts())
 	case "/api/history":
 		h.history(w, in.ID)
 	case "/api/create":

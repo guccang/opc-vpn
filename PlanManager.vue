@@ -28,6 +28,8 @@ import {
 } from "./plans";
 const props = defineProps<{
   name: string;
+  limit: number;
+  connections: number | null;
   plan: Plan;
   usage: Usage;
   busy: boolean;
@@ -152,6 +154,14 @@ function submit() {
         </div>
       </div>
       <dl class="facts">
+        <template v-if="limit"
+          ><dt>共享并发连接</dt>
+          <dd :class="{ red: connections === limit }">
+            {{ connections ?? "—" }} / {{ limit }} 条{{
+              connections === limit ? " · 已满" : ""
+            }}
+          </dd></template
+        >
         <dt>生效时间</dt>
         <dd>
           {{
@@ -179,6 +189,9 @@ function submit() {
         <dt>最近连接</dt>
         <dd>{{ plan.last ? at(plan.last) : "暂无记录" }}</dd>
       </dl>
+      <p v-if="limit" class="minor">
+        TCP 按连接、UDP 按会话计数，满额时拒绝新连接。此处的操作对整组玩家生效。
+      </p>
       <template v-if="plan.state !== 'disabled'">
         <p
           v-if="

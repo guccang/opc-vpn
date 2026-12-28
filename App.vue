@@ -83,6 +83,7 @@ const guests = ref<any[]>([]),
   code = ref("");
 const usage = ref<Usage>({ total: { up: 0, down: 0 }, days: [] });
 const form = reactive({
+  shared: false,
   policy: draft(),
   name: "",
   minutes: 10,
@@ -115,17 +116,21 @@ const shareText = computed(() => {
     how +
     "\n使用授权 · " +
     describe(form.policy) +
+    (form.shared
+      ? "\n全组共享流量和期限，最多同时 10 条代理连接。满额请稍后重试。"
+      : "") +
     "\n邀请有效期至 " +
     until +
     "\n" +
     shareURL.value
   );
 });
-// 切换邀请时清空上一份凭据，自动识别默认保留安卓直扫。
+// 共享链接默认显示网页领取，补发码始终直接导入。
 function showInvite(data: any) {
   result.value = data;
   format.value = form.platform === "auto" ? "android" : form.platform;
-  scan.value = Boolean(data.formats?.[format.value]);
+  scan.value =
+    Boolean(data.formats?.[format.value]) && !(form.shared && data.webQR);
   cards.value = [];
   downloaded.value = false;
   modal.value = "result";
@@ -237,7 +242,7 @@ function date(ts: number) {
 function status(g: any) {
   return g.revoked
     ? "已撤销"
-    : g.used >= g.quota
+    : g.quota > 0 && g.used >= g.quota
       ? "已领完"
       : g.expires <= now.value
         ? "已过期"
@@ -270,6 +275,7 @@ function open(action: string, g: any = null) {
   toast.value = "";
   Object.assign(form, {
     name: g?.name || "",
+    shared: Boolean(g?.connectionLimit),
     policy: draft(g?.plan),
     minutes: 10,
     quota: 1,
@@ -289,6 +295,32 @@ setInterval(() => {
   )
     run(refresh);
 }, 15000);
+// 只拉取共享组的计数，不刷新管理草稿；读取失败时不把旧快照当成当前值。
+let readingSlots = false;
+setInterval(async () => {
+  if (
+    document.hidden ||
+    page.value !== "admin" ||
+    busy.value ||
+    readingSlots ||
+    (modal.value && modal.value !== "manage") ||
+    tab.value !== "授权管理"
+  )
+    return;
+  const groups = guests.value.filter(
+    (g) => g.connectionLimit && g.plan.state === "active",
+  );
+  if (!groups.length) return;
+  readingSlots = true;
+  try {
+    const current = await api("connections");
+    for (const g of groups) g.connections = current[g.id] ?? 0;
+  } catch {
+    for (const g of groups) g.connections = null;
+  } finally {
+    readingSlots = false;
+  }
+}, 3000);
 // 首次打开以及变更后都获取最新历史和授权版本。
 async function details(id: number) {
   await refresh();
@@ -331,7 +363,11 @@ function makeCode() {
 function submit() {
   run(async () => {
     const action = modal.value;
-    const data = await api(action, { ...form, id: target.value?.id });
+    const data = await api(action, {
+      ...form,
+      quota: form.shared ? 0 : form.quota,
+      id: target.value?.id,
+    });
     if (data.url) {
       showInvite(data);
     } else {
@@ -347,6 +383,7 @@ function resend(g: any) {
     const data = await api("scan", { id: g.id });
     Object.assign(form, {
       name: g.name,
+      shared: Boolean(g.connectionLimit),
       policy: draft(g.plan),
       quota: data.remaining,
       code: "",
@@ -511,9 +548,20 @@ const labels: Record<string, string> = {
           <p>请向分享人索取新链接。</p></template
         >
         <form v-if="page === 'claim'" @submit.prevent="claim">
-          <h2>领取个人订阅</h2>
-          <p>{{ modes[info.mode] }} · 还可兑换 {{ info.remaining }} 次</p>
+          <h2>{{ info.shared ? "领取共享订阅" : "领取个人订阅" }}</h2>
+          <p>
+            {{ modes[info.mode] }} ·
+            {{
+              info.shared
+                ? "有效期内不限领取次数"
+                : "还可兑换 " + info.remaining + " 次"
+            }}
+          </p>
           <p class="policy-note">{{ describe(info.policy) }}</p>
+          <p v-if="info.shared" class="minor">
+            全组共用期限、流量和 10
+            条代理连接。一个人可占多条，满额请稍后重试。领取不占用连接。
+          </p>
           <div class="hint">
             <Clock3 />邀请剩余时间 <b>{{ left(info.expires) }}</b>
           </div>
@@ -537,12 +585,19 @@ const labels: Record<string, string> = {
             {{ busy ? "正在准备…" : "确认兑换" }} <ArrowRight />
           </button>
           <p class="minor">
-            确认后消耗一次兑换机会。请保存个人订阅地址，后续更新无需再次兑换。
+            {{
+              info.shared ? "" : "确认后消耗一次兑换机会。"
+            }}请保存订阅地址，后续更新无需再次兑换。
           </p>
         </form>
         <template v-if="page === 'done'">
           <h2>订阅已就绪</h2>
-          <p>{{ clients[client] }} · 仅供本人使用</p>
+          <p>
+            {{ clients[client] }} ·
+            {{
+              result.shared ? "全组共享，最多 10 条并发连接" : "仅供本人使用"
+            }}
+          </p>
           <p class="policy-note">{{ describe(result.policy) }}</p>
           <div class="qr share-qr" v-if="!result.nodes">
             <img :src="result.qr" alt="个人订阅二维码" />
@@ -690,6 +745,15 @@ const labels: Record<string, string> = {
                       >{{ states[g.plan.state] }}</span
                     >
                     <small
+                      v-if="g.connectionLimit"
+                      class="shared-live"
+                      :class="{ filled: g.connections === g.connectionLimit }"
+                      >共享 {{ g.connections ?? "—" }} /
+                      {{ g.connectionLimit }} 条{{
+                        g.connections === g.connectionLimit ? " · 已满" : ""
+                      }}</small
+                    >
+                    <small
                       v-if="g.plan.state === 'active' && percent(g.plan) >= 90"
                       class="low-text"
                       >即将用尽</small
@@ -727,7 +791,11 @@ const labels: Record<string, string> = {
                   </td>
                   <td class="invite-cell" data-label="邀请 / 已兑换">
                     <div>
-                      {{ status(g) }} · {{ g.used }} / {{ g.quota
+                      {{ status(g) }} ·
+                      {{
+                        g.connectionLimit
+                          ? "已领 " + g.used + " 次"
+                          : g.used + " / " + g.quota
                       }}<small>{{ date(g.expires) }} 到期</small>
                     </div>
                   </td>
@@ -753,7 +821,7 @@ const labels: Record<string, string> = {
                         !g.disabled &&
                         !g.revoked &&
                         g.expires > now &&
-                        g.used < g.quota
+                        (g.connectionLimit || g.used < g.quota)
                       "
                       class="link"
                       @click="open('revoke', g)"
@@ -796,7 +864,7 @@ const labels: Record<string, string> = {
       <footer>
         <ShieldCheck />{{
           tab === "授权管理"
-            ? "每 15 秒刷新用量。邀请到期只关闭领取入口。使用期限和流量配额适用于已导入的节点。"
+            ? "共享连接数每 3 秒刷新，用量每 15 秒刷新。邀请到期只关闭领取入口。"
             : "显示最近 200 条记录，时间按本机时区显示。"
         }}
       </footer>
@@ -807,6 +875,8 @@ const labels: Record<string, string> = {
         :key="target.plan.revision"
         :name="target.name"
         :plan="target.plan"
+        :connections="target.connections"
+        :limit="target.connectionLimit"
         :usage="usage"
         :busy="busy"
         :error="error"
@@ -840,8 +910,13 @@ const labels: Record<string, string> = {
         </template>
         <template v-else-if="modal === 'result'">
           <p>
-            发给 {{ form.name }} · 剩余 {{ left(result.expires) }} ·
-            {{ form.quota }} 次兑换
+            {{ form.shared ? "共享组" : "发给" }} {{ form.name }} · 剩余
+            {{ left(result.expires) }} ·
+            {{
+              form.shared
+                ? "不限次领取 · 共享 10 条并发连接"
+                : form.quota + " 次兑换"
+            }}
           </p>
           <p class="policy-note">{{ describe(form.policy) }}</p>
           <div v-if="current && result.webQR" class="segments share-tabs">
@@ -877,7 +952,10 @@ const labels: Record<string, string> = {
             </select>
           </div>
           <div
-            v-if="result.expires <= now || (downloaded && form.quota === 1)"
+            v-if="
+              result.expires <= now ||
+              (downloaded && !form.shared && form.quota === 1)
+            "
             class="warning"
           >
             {{
@@ -956,7 +1034,7 @@ const labels: Record<string, string> = {
               :disabled="busy || downloaded"
               @click="revealNodes"
             >
-              生成长期节点码（消耗 1 次兑换）
+              生成长期节点码{{ form.shared ? "" : "（消耗 1 次兑换）" }}
             </button>
             <button
               v-if="scan"
@@ -968,16 +1046,20 @@ const labels: Record<string, string> = {
               <Download />{{
                 downloaded
                   ? "离线配置已下载"
-                  : "下载离线 " + fileType(format) + "（消耗 1 次兑换）"
+                  : "下载离线 " +
+                    fileType(format) +
+                    (form.shared ? "" : "（消耗 1 次兑换）")
               }}
             </button>
             <p class="minor">
               {{
                 !result.url
-                  ? "沿用原邀请的次数和有效期，上一次补发的码失效。"
-                  : result.directURL
-                    ? "直扫和网页共用兑换次数。"
-                    : ""
+                  ? "沿用原邀请的有效期和领取规则，上一次补发的码失效。"
+                  : form.shared
+                    ? "全组共享使用期限和流量。一个玩家可占多条连接，满额后新连接需等待重试。"
+                    : result.directURL
+                      ? "直扫和网页共用兑换次数。"
+                      : ""
               }}链接仅在此处显示，关闭前请保存。
             </p>
           </template>
@@ -987,12 +1069,34 @@ const labels: Record<string, string> = {
             <div :class="{ 'create-layout': modal === 'create' }">
               <div>
                 <template v-if="modal === 'create'">
-                  <label>访客备注</label
-                  ><input
+                  <label>授权方式</label>
+                  <div class="segments share-kind">
+                    <button
+                      type="button"
+                      :class="{ chosen: !form.shared }"
+                      :aria-pressed="!form.shared"
+                      @click="form.shared = false"
+                    >
+                      普通授权
+                    </button>
+                    <button
+                      type="button"
+                      :class="{ chosen: form.shared }"
+                      :aria-pressed="form.shared"
+                      @click="form.shared = true"
+                    >
+                      <Users />共享授权
+                    </button>
+                  </div>
+                  <label>{{
+                    form.shared ? "共享组备注" : "访客备注"
+                  }}</label><input
                     required
                     v-model.trim="form.name"
                     maxlength="48"
-                    placeholder="例如，家人的手机"
+                    :placeholder="
+                      form.shared ? '例如，玩家共享组' : '例如，家人的手机'
+                    "
                     autofocus
                   />
                   <label>设备与客户端</label>
@@ -1026,7 +1130,11 @@ const labels: Record<string, string> = {
                       v-model.number="form.minutes"
                     />
                   </div>
-                  <div>
+                  <div v-if="form.shared">
+                    <label>可兑换次数</label>
+                    <div class="no-quota">有效期内不限次</div>
+                  </div>
+                  <div v-else>
                     <label>可兑换次数</label
                     ><input
                       type="number"
@@ -1055,6 +1163,12 @@ const labels: Record<string, string> = {
               <div>
                 <section v-if="modal === 'create'" class="new-plan">
                   <h3><CalendarClock />使用授权</h3>
+                  <div v-if="form.shared" class="slot-guide">
+                    <strong>全组最多同时 10 条连接</strong>
+                    <p>
+                      同一链接可发给上千人，领取不占名额。一个玩家可占多条，满额时拒绝新连接。两条线路共用期限和流量。
+                    </p>
+                  </div>
                   <PlanFields v-model="form.policy" />
                 </section>
                 <label>提取码（可选）</label>
@@ -1073,8 +1187,10 @@ const labels: Record<string, string> = {
                   {{
                     form.code
                       ? "已设置提取码，仅可通过网页验证领取。"
-                      : "直接导入和网页领取共用次数。需要长期订阅时，建议发网页领取码。"
-                  }}每位访客请单独创建分享。授权生效或中断时，其他访客可能短暂重连。
+                      : form.shared
+                        ? "建议发送网页领取码，让玩家选择自己的客户端。授权时间全组共用。"
+                        : "直接导入和网页领取共用次数。每位访客请单独创建分享。"
+                  }}授权生效或中断时，其他访客可能短暂重连。
                 </p>
               </div>
             </div>

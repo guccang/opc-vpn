@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// 每个共享授权的两条线路共用此上限，普通授权保持原有行为。
+const sharedLimit = 10
+
 type traffic struct {
 	Up   int64 `json:"up"`
 	Down int64 `json:"down"`
@@ -22,6 +25,8 @@ type delta struct {
 
 type account struct {
 	delta
+	shared                            bool
+	sessions                          map[*binding]struct{}
 	enabled                           bool
 	cap, used, until, reset, reserved int64
 }
@@ -32,9 +37,11 @@ type ledger struct {
 }
 
 type binding struct {
-	ledger *ledger
-	a      *account
-	closed *atomic.Bool
+	ledger   *ledger
+	a        *account
+	closed   *atomic.Bool
+	shared   bool
+	released bool
 }
 
 // 将认证后的用户标签解析为内部编号，未知来源一律不转发。
@@ -54,8 +61,59 @@ func (l *ledger) connect(user string, closed *atomic.Bool) *binding {
 	if a == nil || closed.Load() || a.left(now) <= 0 {
 		return nil
 	}
+	b := &binding{ledger: l, a: a, closed: closed, shared: a.shared}
+	if a.shared {
+		if a.liveCount() >= sharedLimit {
+			return nil
+		}
+		if a.sessions == nil {
+			a.sessions = make(map[*binding]struct{})
+		}
+		a.sessions[b] = struct{}{}
+	}
 	a.Last = now
-	return &binding{l, a, closed}
+	return b
+}
+
+// 调用方持有计量锁。访客引擎重建后旧连接失效，迟到的关闭通知不影响新连接。
+func (a *account) liveCount() int {
+	for b := range a.sessions {
+		if b.closed.Load() {
+			delete(a.sessions, b)
+		}
+	}
+	return len(a.sessions)
+}
+
+// 只从原授权的集合删除当前会话，避免重复关闭多还名额。
+func (b *binding) release() {
+	b.ledger.mu.Lock()
+	defer b.ledger.mu.Unlock()
+	b.released = true
+	delete(b.a.sessions, b)
+}
+
+// 后台短轮询只取共享组当前占用，不触发计量落盘或引擎重载。
+func (l *ledger) sharedCounts() map[int64]int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	counts := make(map[int64]int)
+	for id, a := range l.accounts {
+		if a.enabled && a.shared {
+			counts[id] = a.liveCount()
+		}
+	}
+	return counts
+}
+
+// 管理界面只展示当前并发数，不收集玩家 IP 和目的地址。
+func (l *ledger) connections(id int64) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if a := l.accounts[id]; a != nil {
+		return a.liveCount()
+	}
+	return 0
 }
 
 // 返回本次可传输的最大字节数。重置边界先暂停，数据库切换周期后继续。
@@ -76,7 +134,7 @@ func (b *binding) allowed() bool {
 	}
 	b.ledger.mu.Lock()
 	defer b.ledger.mu.Unlock()
-	return b.a.left(time.Now().Unix()) > 0
+	return !b.released && b.a.left(time.Now().Unix()) > 0
 }
 
 // 按北京时间分日累计，最近连接时间只在认证并建立连接时更新。
@@ -104,6 +162,9 @@ func (b *binding) take(size int, download, packet bool) int {
 	b.ledger.mu.Lock()
 	defer b.ledger.mu.Unlock()
 	now := time.Now().Unix()
+	if b.released || b.closed.Load() {
+		return 0
+	}
 	n := min(int64(size), b.a.left(now))
 	if packet && n < int64(size) {
 		return 0
@@ -180,6 +241,7 @@ func (l *ledger) publish(plans []rowPlan, paid map[int64]delta) {
 			}
 		}
 		a.enabled = p.State == "active"
+		a.shared = p.shared
 		a.cap = p.Cap
 		a.used = p.Up + p.Down
 		a.until = p.Until

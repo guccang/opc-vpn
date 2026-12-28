@@ -53,9 +53,19 @@ func (h *hub) invitation(w http.ResponseWriter, token, platform, pin string, exp
 	send(w, 200, out)
 }
 
-// 过滤不合理的时间、次数和提取码。
+// 大型共享邀请允许同一出口的玩家集中领取，保留对普通邀请和异常高频访问的保护。
+func (h *hub) bulkAllowed(ip, token string) bool {
+	if h.limited("shared"+ip, 3000) {
+		return false
+	}
+	var shared bool
+	must(h.db.QueryRow("SELECT EXISTS(SELECT 1 FROM guest WHERE token=? AND quota=0)", digest(token)).Scan(&shared))
+	return shared
+}
+
+// 只有显式选择共享模式才允许用零表示领取不限次。旧版遗漏次数的请求仍会拒绝。
 func valid(in input) bool {
-	return in.Minutes >= 1 && in.Minutes <= 10080 && in.Quota >= 1 && in.Quota <= 10 && (in.Code == "" || codePattern.MatchString(in.Code))
+	return in.Minutes >= 1 && in.Minutes <= 10080 && (in.Shared && in.Quota == 0 || !in.Shared && in.Quota >= 1 && in.Quota <= 10) && (in.Code == "" || codePattern.MatchString(in.Code))
 }
 
 // 列表中不返回可用于连接或兑换的令牌。
@@ -68,6 +78,10 @@ func (h *hub) list(w http.ResponseWriter) {
 	for rows.Next() {
 		var g guest
 		must(rows.Scan(append([]any{&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created, &g.CanScan}, g.Plan.fields()...)...))
+		if g.Quota == 0 {
+			g.ConnectionLimit = sharedLimit
+			g.Connections = h.meters.connections(g.ID)
+		}
 		guests = append(guests, g)
 	}
 	must(rows.Err())
@@ -89,7 +103,7 @@ func record(t *sql.Tx, id int64, kind, client string) {
 	must(err)
 }
 
-// 一份邀请对应一个人，多个设备可共享同一授权。
+// 同一邀请的所有领取共用节点凭据、授权周期和流量配额。
 func (h *hub) create(w http.ResponseWriter, in input) {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" || len([]rune(in.Name)) > 48 || !platforms[in.Platform] || !valid(in) || (in.Mode != "both" && in.Mode != "reality" && in.Mode != "ss") {
@@ -116,7 +130,11 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 	must(err)
 	_, err = t.Exec("INSERT INTO plans(uid,days,starts,until_at,cap,cycle) VALUES(?,?,?,?,?,?)", id, v.Days, v.Starts, v.Until, v.Cap, v.Reset)
 	must(err)
-	record(t, id, "创建分享", in.Platform)
+	kind := "创建分享"
+	if in.Shared {
+		kind = "创建共享授权"
+	}
+	record(t, id, kind, in.Platform)
 	must(t.Commit())
 	h.invitation(w, token, in.Platform, in.Code, expires)
 }
@@ -126,10 +144,9 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 	t, err := h.db.Begin()
 	must(err)
 	defer t.Rollback()
-	var used int
-	var disabled bool
+	var shared, disabled bool
 	var platform string
-	err = t.QueryRow("SELECT used,disabled,platform FROM guest WHERE id=?", in.ID).Scan(&used, &disabled, &platform)
+	err = t.QueryRow("SELECT quota=0,disabled,platform FROM guest WHERE id=?", in.ID).Scan(&shared, &disabled, &platform)
 	if err == sql.ErrNoRows || disabled {
 		fail(w, 409, "用户不存在或已停用")
 		return
@@ -147,7 +164,7 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 		kind = "停用授权"
 		_, err = t.Exec("UPDATE guest SET disabled=1,revoked=1,uuid='',psk='' WHERE id=?", in.ID)
 	case "/api/replace":
-		if !valid(in) {
+		if in.Shared != shared || !valid(in) {
 			fail(w, 400, "链接参数不正确")
 			return
 		}
@@ -180,7 +197,7 @@ func (h *hub) resendScan(w http.ResponseWriter, id int64) {
 	var original, pin, platform string
 	var exp int64
 	var remaining int
-	err = t.QueryRow("SELECT token,pin,platform,expires,quota-used FROM guest WHERE id=? AND used<quota AND revoked=0 AND disabled=0 AND expires>unixepoch()", id).Scan(&original, &pin, &platform, &exp, &remaining)
+	err = t.QueryRow("SELECT token,pin,platform,expires,CASE WHEN quota=0 THEN 0 ELSE quota-used END FROM guest WHERE id=? AND (quota=0 OR used<quota) AND revoked=0 AND disabled=0 AND expires>unixepoch()", id).Scan(&original, &pin, &platform, &exp, &remaining)
 	if err == sql.ErrNoRows {
 		fail(w, 410, "邀请已失效或已领完")
 		return
@@ -244,7 +261,7 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 			must(err)
 		}
 	}
-	err = t.QueryRow("SELECT id,expires,used,quota,pin,platform,mode,uuid,psk FROM guest WHERE token=? AND revoked=0 AND disabled=0 AND expires>unixepoch() AND used<quota", key).Scan(&id, &exp, &used, &quota, &pin, &platform, &mode, &uid, &psk)
+	err = t.QueryRow("SELECT id,expires,used,quota,pin,platform,mode,uuid,psk FROM guest WHERE token=? AND revoked=0 AND disabled=0 AND expires>unixepoch() AND (quota=0 OR used<quota)", key).Scan(&id, &exp, &used, &quota, &pin, &platform, &mode, &uid, &psk)
 	if err == sql.ErrNoRows {
 		fail(w, 410, "链接已过期、被撤销或兑换次数已用完")
 		return
@@ -267,7 +284,7 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 		}
 	}
 	if !redeem {
-		send(w, 200, map[string]any{"expires": exp, "remaining": quota - used, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix(), "policy": policy.terms})
+		send(w, 200, map[string]any{"expires": exp, "remaining": max(0, quota-used), "shared": quota == 0, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix(), "policy": policy.terms})
 		return
 	}
 	if !platforms[in.Platform] || in.Platform == "auto" || (platform != "auto" && platform != in.Platform) {
@@ -275,17 +292,19 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 		return
 	}
 	if pin != "" {
-		if h.limited("pin"+key, 8) {
+		// 合法提取不消耗输错次数，避免第九位玩家无法验证。
+		if h.tries["pin"+key] >= 8 && h.window == time.Now().Unix()/600 {
 			fail(w, 429, "提取码尝试过多，请稍后再试")
 			return
 		}
 		if !equal(pin, pinHash(in.Token, in.Code)) {
+			h.limited("pin"+key, 8)
 			fail(w, 403, "提取码错误")
 			return
 		}
 	}
 	token := rand.Text() + rand.Text()
-	result, err := t.Exec("UPDATE guest SET used=used+1 WHERE id=? AND used<quota AND expires>unixepoch() AND disabled=0 AND revoked=0", id)
+	result, err := t.Exec("UPDATE guest SET used=used+1 WHERE id=? AND (quota=0 OR used<quota) AND expires>unixepoch() AND disabled=0 AND revoked=0", id)
 	must(err)
 	if n, _ := result.RowsAffected(); n != 1 {
 		fail(w, 410, "邀请已失效")
@@ -334,6 +353,7 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 	out := delivery(in.Platform, url)
 	out["expires"] = policy.Until
 	out["policy"] = policy.terms
+	out["shared"] = quota == 0
 	if in.Platform == generic {
 		data, _ := h.engine.profile(generic, mode, uid, psk, true, "")
 		out["nodes"] = nodeCards(data)

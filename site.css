@@ -1205,3 +1205,46 @@ progress::-moz-progress-bar {
     padding: 12px;
   }
 }
+/* 共享邀请在创建、列表和管理页面中都明确标注连接单位。 */
+.share-kind button {
+  font-size: 14px;
+}
+.no-quota {
+  display: flex;
+  align-items: center;
+  height: 45px;
+  padding: 0 10px;
+  font-size: 14px;
+  background: var(--tint);
+  color: var(--green);
+  border-radius: 9px;
+}
+.slot-guide {
+  margin-top: 12px;
+  background: var(--card);
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.slot-guide strong,
+.shared-live {
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.slot-guide strong {
+  font-size: 14px;
+}
+.slot-guide p {
+  font-size: 13px;
+  line-height: 1.6;
+  margin: 5px 0 0;
+}
+.shared-live.filled {
+  color: #c47219;
+}
+@media (max-width: 430px) {
+  .no-quota {
+    font-size: 12px;
+  }
+}

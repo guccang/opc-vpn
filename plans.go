@@ -36,6 +36,7 @@ type plan struct {
 
 type rowPlan struct {
 	plan
+	shared   bool
 	id       int64
 	used     int
 	disabled bool
@@ -201,7 +202,7 @@ func (p *plan) fields() []any {
 
 // 在事务中读取授权快照，不持有游标执行更新。
 func loadPlans(t *sql.Tx) ([]rowPlan, error) {
-	rows, err := t.Query("SELECT g.id,g.used,g.disabled," + planColumns + " FROM guest g JOIN plans p ON p.uid=g.id")
+	rows, err := t.Query("SELECT g.id,g.used,g.disabled,g.quota=0," + planColumns + " FROM guest g JOIN plans p ON p.uid=g.id")
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +210,7 @@ func loadPlans(t *sql.Tx) ([]rowPlan, error) {
 	var result []rowPlan
 	for rows.Next() {
 		var p rowPlan
-		if err = rows.Scan(append([]any{&p.id, &p.used, &p.disabled}, p.fields()...)...); err != nil {
+		if err = rows.Scan(append([]any{&p.id, &p.used, &p.disabled, &p.shared}, p.fields()...)...); err != nil {
 			return nil, err
 		}
 		result = append(result, p)

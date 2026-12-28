@@ -1,10 +1,11 @@
-// 使用和服务器相同版本的 sing-box 路由钩子按已认证用户计量，不开放统计端口。
+// 使用和服务器相同版本的 sing-box 出站处理器按已认证用户计量，不开放统计端口。
 package main
 
 import (
 	"context"
 	"net"
 	"sync/atomic"
+	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
@@ -13,17 +14,19 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	boxService "github.com/sagernet/sing-box/adapter/service"
+	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/dns"
 	"github.com/sagernet/sing-box/dns/transport/local"
+	boxlog "github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/shadowsocks"
 	"github.com/sagernet/sing-box/protocol/vless"
-	tun "github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	singService "github.com/sagernet/sing/service"
 )
 
 type guestBox struct {
@@ -38,7 +41,8 @@ func newGuestBox(raw []byte, accounting *ledger) (*guestBox, error) {
 	in, out, ns := inbound.NewRegistry(), outbound.NewRegistry(), dns.NewTransportRegistry()
 	vless.RegisterInbound(in)
 	shadowsocks.RegisterInbound(in)
-	direct.RegisterOutbound(out)
+	g := &guestBox{ledger: accounting}
+	outbound.Register[option.DirectOutboundOptions](out, C.TypeDirect, g.newOutbound)
 	local.RegisterTransport(ns)
 	base, cancel := context.WithCancel(context.Background())
 	ctx := box.Context(base, in, out, endpoint.NewRegistry(), ns, boxService.NewRegistry(), boxCert.NewRegistry())
@@ -52,8 +56,7 @@ func newGuestBox(raw []byte, accounting *ledger) (*guestBox, error) {
 		cancel()
 		return nil, err
 	}
-	g := &guestBox{Box: instance, cancel: cancel, ledger: accounting}
-	instance.Router().AppendTracker(g)
+	g.Box, g.cancel = instance, cancel
 	return g, nil
 }
 
@@ -64,27 +67,63 @@ func (g *guestBox) stop() {
 	_ = g.Close()
 }
 
-// 套接字读入表示访客上传，写出表示访客下载。
-func (g *guestBox) RoutedConnection(_ context.Context, c net.Conn, m adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) net.Conn {
-	b := g.ledger.connect(m.User, &g.closed)
-	if b == nil {
-		_ = c.Close()
-	}
-	return &meterConn{Conn: c, b: b}
+// 在向目标发起连接之前执行准入，避免已拒绝的访客仍然触发对外拨号。
+type guestOutbound struct {
+	*direct.Outbound
+	owner   *guestBox
+	manager adapter.ConnectionManager
 }
 
-// SS2022 的 UDP 与 Reality 的分组流量计入相同的访客额度。
-func (g *guestBox) RoutedPacketConnection(_ context.Context, c N.PacketConn, m adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) N.PacketConn {
-	b := g.ledger.connect(m.User, &g.closed)
-	if b == nil {
-		_ = c.Close()
+var _ adapter.ConnectionHandler = (*guestOutbound)(nil)
+var _ adapter.PacketConnectionHandler = (*guestOutbound)(nil)
+
+// 保留引擎的原生直连和连接管理，仅在代理转发入口增加检查。
+func (g *guestBox) newOutbound(ctx context.Context, r adapter.Router, logger boxlog.ContextLogger, tag string, opts option.DirectOutboundOptions) (adapter.Outbound, error) {
+	raw, err := direct.NewOutbound(ctx, r, logger, tag, opts)
+	if err != nil {
+		return nil, err
 	}
-	return &meterPacket{PacketConn: c, b: b}
+	return &guestOutbound{raw.(*direct.Outbound), g, singService.FromContext[adapter.ConnectionManager](ctx)}, nil
 }
 
-// 当前没有配置 TUN 入站。
-func (g *guestBox) RoutedFlow(context.Context, adapter.InboundContext, adapter.Rule, adapter.Outbound) tun.FlowTracker {
-	return nil
+// 每个已认证的 TCP 代理流占一个名额，在双向转发结束或拨号失败时释放。
+func (o *guestOutbound) NewConnection(ctx context.Context, c net.Conn, m adapter.InboundContext, done N.CloseHandlerFunc) {
+	b := o.owner.ledger.connect(m.User, &o.owner.closed)
+	if b == nil {
+		N.CloseOnHandshakeFailure(c, done, net.ErrClosed)
+		return
+	}
+	o.manager.NewConnection(ctx, o.Outbound, &meterConn{Conn: c, b: b}, m, b.onClose(done))
+}
+
+// 一个 UDP 会话只占一份名额。共享授权下默认最多空闲一分钟，保留 DNS 等更短的超时。
+func (o *guestOutbound) NewPacketConnection(ctx context.Context, c N.PacketConn, m adapter.InboundContext, done N.CloseHandlerFunc) {
+	b := o.owner.ledger.connect(m.User, &o.owner.closed)
+	if b == nil {
+		N.CloseOnHandshakeFailure(c, done, net.ErrClosed)
+		return
+	}
+	if b.shared {
+		if m.UDPTimeout == 0 {
+			proto := m.Protocol
+			if proto == "" {
+				proto = C.PortProtocols[m.Destination.Port]
+			}
+			m.UDPTimeout = C.ProtocolTimeouts[proto]
+		}
+		if m.UDPTimeout <= 0 || m.UDPTimeout > time.Minute {
+			m.UDPTimeout = time.Minute
+		}
+	}
+	o.manager.NewPacketConnection(ctx, o.Outbound, &meterPacket{PacketConn: c, b: b}, m, b.onClose(done))
+}
+
+// 同一会话的多个结束信号只释放一次，不影响其余连接。
+func (b *binding) onClose(done N.CloseHandlerFunc) N.CloseHandlerFunc {
+	if !b.shared {
+		return done
+	}
+	return N.OnceClose(N.AppendClose(done, func(_ error) { b.release() }))
 }
 
 type meterConn struct {
