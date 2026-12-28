@@ -370,35 +370,26 @@ function makeCode() {
 function submit() {
   run(async () => {
     const action = modal.value;
-    const data = await api(action, {
-      ...form,
-      quota: form.shared ? 0 : form.quota,
-      connectionLimit:
-        form.shared && action === "create" ? form.connectionLimit : undefined,
-      id: target.value?.id,
-    });
+    // 补发只传授权编号，实际剩余次数、到期时间和两种入口均由服务端返回。
+    const data = await api(
+      action,
+      action === "scan"
+        ? { id: target.value.id }
+        : {
+            ...form,
+            quota: form.shared ? 0 : form.quota,
+            connectionLimit:
+              form.shared && action === "create" ? form.connectionLimit : undefined,
+            id: target.value?.id,
+          },
+    );
+    if (data.resent) form.quota = data.remaining;
     if (data.url) {
       showInvite(data);
     } else {
       modal.value = "";
       notice("已更新授权");
     }
-    await refresh();
-  });
-}
-// 对未过期的旧邀请补发扫码入口，沿用原来的额度与到期时间。
-function resend(g: any) {
-  run(async () => {
-    const data = await api("scan", { id: g.id });
-    Object.assign(form, {
-      name: g.name,
-      shared: Boolean(g.connectionLimit),
-      policy: draft(g.plan),
-      quota: data.remaining,
-      code: "",
-      platform: g.platform,
-    });
-    showInvite(data);
     await refresh();
   });
 }
@@ -473,6 +464,7 @@ async function downloadFile(offline = false) {
 const labels: Record<string, string> = {
   create: "创建分享",
   replace: "重置授权",
+  scan: "补发分享链接",
   disable: "停用用户",
   revoke: "撤销分享",
   result: "分享链接已生成",
@@ -821,10 +813,10 @@ const labels: Record<string, string> = {
                       v-if="g.canScan && status(g) === '可兑换'"
                       class="link"
                       :disabled="busy"
-                      @click="resend(g)"
-                      title="沿用剩余次数，替换上次补发的导入码"
+                      @click="open('scan', g)"
+                      title="补发网页领取链接和客户端导入码"
                     >
-                      补发导入码
+                      补发链接
                     </button>
                     <button
                       v-if="
@@ -1062,8 +1054,8 @@ const labels: Record<string, string> = {
             </button>
             <p class="minor">
               {{
-                !result.url
-                  ? "沿用原邀请的有效期和领取规则，上一次补发的码失效。"
+                result.resent
+                  ? "网页和导入码沿用原邀请的领取规则。再次补发会替换这两个入口。"
                   : form.shared
                     ? "全组共享使用期限和流量。一个玩家可占多条连接，满额后新连接需等待重试。"
                     : result.directURL
@@ -1203,6 +1195,12 @@ const labels: Record<string, string> = {
               </div>
             </div>
           </template>
+          <template v-else-if="modal === 'scan'">
+            <p>为「{{ target.name }}」生成网页领取链接和客户端导入码。沿用原邀请的有效期和领取规则。</p>
+            <p class="warning">
+              上次补发的链接和二维码将失效。首次创建的邀请和已领取的订阅继续有效。
+            </p>
+          </template>
           <p class="warning" v-else>
             {{
               modal === "disable"
@@ -1218,9 +1216,15 @@ const labels: Record<string, string> = {
             <button type="button" @click="close">取消</button
             ><button
               :disabled="busy"
-              :class="modal === 'create' ? 'primary' : 'danger'"
+              :class="['create', 'scan'].includes(modal) ? 'primary' : 'danger'"
             >
-              {{ modal === "create" ? "生成临时链接" : labels[modal] }}
+              {{
+                modal === "create"
+                  ? "生成临时链接"
+                  : modal === "scan"
+                    ? "确认补发"
+                    : labels[modal]
+              }}
             </button>
           </div>
         </template>

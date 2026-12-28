@@ -151,3 +151,78 @@ func TestAndroidDirect(t *testing.T) {
 		t.Fatal("跨入口并发重复领取")
 	}
 }
+
+// 同一批补发链接可从浏览器和客户端两种入口领取，替换只影响先前补发的入口。
+func TestResendWebAndDirect(t *testing.T) {
+	h := openHub(":memory:", testOrigin, "")
+	defer h.db.Close()
+	h.engine = &fakeEngine{}
+	original, direct := sharedInvite(t, h, "")
+	type reply struct {
+		URL, WebQR, DirectURL, QR string
+		Resent                    bool
+		Expires                   int64
+		ConnectionLimit           int
+	}
+	// 只用管理员会话补发，并验证两种二维码都使用同一个新令牌。
+	resend := func() reply {
+		t.Helper()
+		r := planCall(h, "/api/scan", obj{"id": 1}, true)
+		var x reply
+		must(json.Unmarshal(r.Body.Bytes(), &x))
+		alias := strings.TrimPrefix(x.URL, testOrigin+"/s/#")
+		if r.Code != 200 || !x.Resent || x.ConnectionLimit != 20 || alias == original || alias == "" || x.WebQR != qrData(x.URL) || x.QR != qrData(x.DirectURL) || x.DirectURL != testOrigin+importPath(alias, meta) {
+			t.Fatal("补发的直扫和网页入口不匹配")
+		}
+		return x
+	}
+	a := resend()
+	request := obj{"token": strings.TrimPrefix(a.URL, testOrigin+"/s/#"), "platform": "windows"}
+	// 同一网络下超过普通网页频率的共享预览也应正常，预览不可启动授权。
+	for i := 0; i < 110; i++ {
+		if r := planCall(h, "/api/info", request, false); r.Code != 200 || !strings.Contains(r.Body.String(), `"shared":true`) {
+			t.Fatal("补发网页预览", i, r.Code)
+		}
+	}
+	if planFor(h, 1).Activated != 0 {
+		t.Fatal("预览启动了授权")
+	}
+	r := planCall(h, "/api/redeem", request, false)
+	var sub struct{ URL string }
+	must(json.Unmarshal(r.Body.Bytes(), &sub))
+	if r.Code != 200 || !strings.HasPrefix(sub.URL, testOrigin+"/sub/") || planCall(h, strings.TrimPrefix(a.DirectURL, testOrigin), nil, false).Code != 200 {
+		t.Fatal("补发入口兑换失败")
+	}
+	b := resend()
+	if a.Expires != b.Expires || a.URL == b.URL || planCall(h, "/api/redeem", request, false).Code == 200 || planCall(h, strings.TrimPrefix(a.DirectURL, testOrigin), nil, false).Code != 410 {
+		t.Fatal("旧补发仍有效或有效期变化")
+	}
+	request["token"] = strings.TrimPrefix(b.URL, testOrigin+"/s/#")
+	if planCall(h, "/api/info", request, false).Code != 200 || planCall(h, "/api/info", obj{"token": original}, false).Code != 200 || planCall(h, direct, nil, false).Code != 200 {
+		t.Fatal("新补发或原始邀请受损")
+	}
+	if planCall(h, "/api/revoke", obj{"id": 1}, true).Code != 200 || planCall(h, "/api/redeem", request, false).Code == 200 || planCall(h, strings.TrimPrefix(sub.URL, testOrigin), nil, false).Code != 200 {
+		t.Fatal("撤销入口时未正确保留已兑换订阅")
+	}
+}
+
+// 指定应用和兑换次数对补发网页同样有效，访问网页不能绕过原始邀请的限制。
+func TestResendRestrictedWeb(t *testing.T) {
+	h := openHub(":memory:", testOrigin, "")
+	defer h.db.Close()
+	h.engine = &fakeEngine{}
+	h.sessions[digest("local")] = time.Now().Unix() + 120
+	r := planCall(h, "/api/create", obj{"name": "指定安卓", "minutes": 5, "platform": meta, "quota": 1, "mode": "both"}, true)
+	var original, alias struct{ URL, DirectURL string }
+	must(json.Unmarshal(r.Body.Bytes(), &original))
+	r = planCall(h, "/api/scan", obj{"id": 1}, true)
+	must(json.Unmarshal(r.Body.Bytes(), &alias))
+	in := obj{"token": strings.TrimPrefix(alias.URL, testOrigin+"/s/#"), "platform": "mac"}
+	if planCall(h, "/api/redeem", in, false).Code != 400 {
+		t.Fatal("补发网页绕过客户端限制")
+	}
+	in["platform"] = meta
+	if planCall(h, "/api/redeem", in, false).Code != 200 || planCall(h, strings.TrimPrefix(original.DirectURL, testOrigin), nil, false).Code != 410 || planCall(h, strings.TrimPrefix(alias.DirectURL, testOrigin), nil, false).Code != 410 {
+		t.Fatal("补发和原邀请未共用领取次数")
+	}
+}

@@ -45,13 +45,16 @@ func allowDirect(platform, pin string) bool {
 }
 
 // 直扫和网页共用同一份邀请的次数、过期时间和撤销状态。
-func (h *hub) invitation(w http.ResponseWriter, token, platform, pin string, expires int64, limit int) {
+func (h *hub) invitation(token, platform, pin string, expires int64, limit int) obj {
 	page := h.origin + "/s/#" + token
 	out := obj{"url": page, "webQR": qrData(page), "expires": expires, "connectionLimit": limit}
 	out["qr"] = out["webQR"]
 	h.directOptions(out, token, platform, pin)
-	send(w, 200, out)
+	return out
 }
+
+// 补发令牌只保存摘要，网页、直导和集中领取检查均按同一原邀请查找。
+const invitationKeySQL = "COALESCE((SELECT invitation FROM scan_alias WHERE token=?1),?1)"
 
 // 大型共享邀请允许同一出口的玩家集中领取，保留对普通邀请和异常高频访问的保护。
 func (h *hub) bulkAllowed(ip, token string) bool {
@@ -59,7 +62,7 @@ func (h *hub) bulkAllowed(ip, token string) bool {
 		return false
 	}
 	var shared bool
-	must(h.db.QueryRow("SELECT EXISTS(SELECT 1 FROM guest WHERE token=? AND quota=0)", digest(token)).Scan(&shared))
+	must(h.db.QueryRow("SELECT EXISTS(SELECT 1 FROM guest WHERE token="+invitationKeySQL+" AND quota=0)", digest(token)).Scan(&shared))
 	return shared
 }
 
@@ -141,7 +144,7 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 	}
 	record(t, id, kind, in.Platform)
 	must(t.Commit())
-	h.invitation(w, token, in.Platform, in.Code, expires, limit)
+	send(w, 200, h.invitation(token, in.Platform, in.Code, expires, limit))
 }
 
 // 撤销邀请不影响旧订阅，停用与重置则立即撤销订阅和已下载的节点凭据。
@@ -189,13 +192,13 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 	record(t, in.ID, kind, "")
 	must(h.reconcile(t, time.Now().Unix(), false, nil))
 	if token != "" {
-		h.invitation(w, token, platform, in.Code, exp, limit)
+		send(w, 200, h.invitation(token, platform, in.Code, exp, limit))
 		return
 	}
 	send(w, 200, true)
 }
 
-// 为仍可兑换的老邀请补发直扫入口。不重置凭据、不延长有效期，也不取回原链接。
+// 一次补发同时生成网页和直导入口，替换旧补发令牌，保留原始邀请和已兑换的订阅。
 func (h *hub) resendScan(w http.ResponseWriter, id int64) {
 	t, err := h.db.Begin()
 	must(err)
@@ -221,10 +224,11 @@ func (h *hub) resendScan(w http.ResponseWriter, id int64) {
 	token := rand.Text() + rand.Text()
 	_, err = t.Exec("INSERT INTO scan_alias(token,invitation) VALUES(?,?) ON CONFLICT(invitation) DO UPDATE SET token=excluded.token", digest(token), original)
 	must(err)
-	record(t, id, "补发导入码", platform)
+	record(t, id, "补发分享链接", platform)
 	must(t.Commit())
-	out := obj{"expires": exp, "remaining": remaining, "connectionLimit": policy.ConnectionLimit}
-	h.directOptions(out, token, platform, pin)
+	out := h.invitation(token, platform, pin, exp, policy.ConnectionLimit)
+	out["remaining"] = remaining
+	out["resent"] = true
 	send(w, 200, out)
 }
 
@@ -257,18 +261,8 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 	defer t.Rollback()
 	var id, exp int64
 	var used, quota int
-	var pin, platform, mode, uid, psk string
-	key := digest(in.Token)
-	if direct != "" {
-		var original string
-		err = t.QueryRow("SELECT invitation FROM scan_alias WHERE token=?", key).Scan(&original)
-		if err == nil {
-			key = original
-		} else if err != sql.ErrNoRows {
-			must(err)
-		}
-	}
-	err = t.QueryRow("SELECT id,expires,used,quota,pin,platform,mode,uuid,psk FROM guest WHERE token=? AND revoked=0 AND disabled=0 AND expires>unixepoch() AND (quota=0 OR used<quota)", key).Scan(&id, &exp, &used, &quota, &pin, &platform, &mode, &uid, &psk)
+	var pin, platform, mode, uid, psk, key string
+	err = t.QueryRow("SELECT id,expires,used,quota,pin,platform,mode,uuid,psk,token FROM guest WHERE token="+invitationKeySQL+" AND revoked=0 AND disabled=0 AND expires>unixepoch() AND (quota=0 OR used<quota)", digest(in.Token)).Scan(&id, &exp, &used, &quota, &pin, &platform, &mode, &uid, &psk, &key)
 	if err == sql.ErrNoRows {
 		fail(w, 410, "链接已过期、被撤销或兑换次数已用完")
 		return
