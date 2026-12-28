@@ -28,7 +28,7 @@ type reader interface {
 }
 type engine interface {
 	sync(reader) error
-	profile(string, string, string, string, bool) (string, string)
+	profile(string, string, string, string, bool, string) (string, string)
 }
 type keys struct{ Private, Public, Short, SS string }
 type service struct {
@@ -172,7 +172,7 @@ func (e *service) sync(r reader) error {
 }
 
 // 为不同客户端输出订阅或本地文件；只下发该用户选择的线路。
-func (e *service) profile(client, mode, uid, key string, download bool) (string, string) {
+func (e *service) profile(client, mode, uid, key string, download bool, refreshURL string) (string, string) {
 	var names, links []string
 	var nodes []obj
 	if mode != "ss" {
@@ -196,12 +196,21 @@ func (e *service) profile(client, mode, uid, key string, download bool) (string,
 	}
 	// YAML 支持行内 JSON 语法；逐行输出便于人工核对。
 	var b strings.Builder
-	b.WriteString("# NodeHub 私人订阅，请勿转发\nmode: rule\nallow-lan: false\nipv6: false\nlog-level: warning\nproxies:\n")
-	for _, n := range nodes {
-		j, _ := json.Marshal(n)
-		fmt.Fprintf(&b, "  - %s\n", j)
+	b.WriteString("# NodeHub 私人订阅，请勿转发\nmode: rule\nallow-lan: false\nipv6: false\nlog-level: warning\n")
+	if refreshURL != "" {
+		// 扫码地址只用于首装；代理集单独持有个人订阅地址，内置初始节点以备断网。
+		payload, err := json.Marshal(nodes)
+		must(err)
+		fmt.Fprintf(&b, "proxy-providers:\n  NodeHub:\n    type: http\n    url: %q\n    interval: 43200\n    proxy: DIRECT\n    payload: %s\n", refreshURL, payload)
+		b.WriteString("proxy-groups:\n  - name: 线路选择\n    type: select\n    proxies: [自动切换, DIRECT]\n    use: [NodeHub]\n  - name: 自动切换\n    type: fallback\n    use: [NodeHub]\n    url: https://www.gstatic.com/generate_204\n    interval: 60\n    timeout: 5000\n    lazy: false\n")
+	} else {
+		b.WriteString("proxies:\n")
+		for _, n := range nodes {
+			j, _ := json.Marshal(n)
+			fmt.Fprintf(&b, "  - %s\n", j)
+		}
+		fmt.Fprintf(&b, "proxy-groups:\n  - name: 线路选择\n    type: select\n    proxies: [自动切换, %s, DIRECT]\n  - name: 自动切换\n    type: fallback\n    proxies: [%s]\n    url: https://www.gstatic.com/generate_204\n    interval: 60\n    timeout: 5000\n    lazy: false\n", strings.Join(names, ", "), strings.Join(names, ", "))
 	}
-	fmt.Fprintf(&b, "proxy-groups:\n  - name: 线路选择\n    type: select\n    proxies: [自动切换, %s, DIRECT]\n  - name: 自动切换\n    type: fallback\n    proxies: [%s]\n    url: https://www.gstatic.com/generate_204\n    interval: 60\n    timeout: 5000\n    lazy: false\n", strings.Join(names, ", "), strings.Join(names, ", "))
 	fmt.Fprintf(&b, "rules:\n  - IP-CIDR,%s/32,DIRECT,no-resolve\n  - DOMAIN,localhost,DIRECT\n  - DOMAIN-SUFFIX,local,DIRECT\n  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n  - IP-CIDR,169.254.0.0/16,DIRECT,no-resolve\n  - IP-CIDR6,::1/128,DIRECT,no-resolve\n  - IP-CIDR6,fc00::/7,DIRECT,no-resolve\n  - IP-CIDR6,fe80::/10,DIRECT,no-resolve\n  - DOMAIN-SUFFIX,cn,DIRECT\n  - GEOSITE,cn,DIRECT\n  - GEOIP,CN,DIRECT,no-resolve\n  - MATCH,线路选择\n", e.host)
 	return b.String(), "NodeHub.yaml"
 }

@@ -43,6 +43,7 @@ type guest struct {
 	Disabled bool   `json:"disabled"`
 	Revoked  bool   `json:"revoked"`
 	Created  int64  `json:"created"`
+	CanScan  bool   `json:"canScan"`
 }
 type event struct {
 	Name   string `json:"name"`
@@ -71,6 +72,7 @@ func openHub(path, origin, admin string) *hub {
  uuid TEXT NOT NULL,psk TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS grant_token(token TEXT PRIMARY KEY,uid INTEGER NOT NULL,client TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS file_claim(token TEXT PRIMARY KEY,uid INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS scan_alias(token TEXT PRIMARY KEY,invitation TEXT UNIQUE NOT NULL);
  CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,uid INTEGER,kind TEXT,client TEXT,at INTEGER);
  CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY,v TEXT);
  `)
@@ -145,6 +147,10 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.download(w, r)
+		case strings.HasPrefix(r.URL.Path, "/import/"):
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			h.direct(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -189,7 +195,7 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 429, "访问频繁，请稍后再试")
 			return
 		}
-		h.claim(w, in, p == "/api/redeem")
+		h.claim(w, in, p == "/api/redeem", "")
 		return
 	}
 	c, err := r.Cookie("__Host-nodehub")
@@ -206,6 +212,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.list(w)
 	case "/api/create":
 		h.create(w, in)
+	case "/api/scan":
+		h.resendScan(w, in.ID)
 	case "/api/revoke", "/api/disable", "/api/replace":
 		h.change(w, p, in)
 	default:

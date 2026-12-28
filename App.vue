@@ -30,6 +30,7 @@ import {
 
 const visitor = location.pathname === "/s/";
 const downloaded = ref(false);
+const scan = ref(false);
 // 在同一个标签页内打开另一条分享时重新检查令牌。
 if (visitor) window.addEventListener("hashchange", () => location.reload());
 let token = location.hash.slice(1);
@@ -68,6 +69,31 @@ const form = reactive({
   platform: "auto",
   mode: "both",
   code: "",
+});
+// 弹窗中的地址、二维码、下载和分享文案始终对应选中的方式。
+const shareURL = computed(() =>
+  scan.value ? result.value.directURL : result.value.url,
+);
+const shareQR = computed(() =>
+  scan.value ? result.value.qr : (result.value.webQR ?? result.value.qr),
+);
+const shareText = computed(() => {
+  const until = date(result.value.expires);
+  if (scan.value)
+    return (
+      "请在 " +
+      until +
+      " 前用 Clash Meta「配置 → ＋ → 从二维码导入」扫码并保存，或用「从 URL 导入」粘贴下方地址。若遇 EOF，请暂停原代理再保存。\n" +
+      shareURL.value
+    );
+  return (
+    "请在 " +
+    until +
+    " 前用浏览器打开链接领取个人订阅。" +
+    (form.code ? "提取码将单独发送。" : "") +
+    "\n" +
+    shareURL.value
+  );
 });
 let offset = 0,
   toastTimer: any;
@@ -242,11 +268,30 @@ function submit() {
     const data = await api(action, { ...form, id: target.value?.id });
     if (data.url) {
       result.value = data;
+      scan.value = Boolean(data.directURL);
+      downloaded.value = false;
       modal.value = "result";
     } else {
       modal.value = "";
       notice("已更新授权");
     }
+    await refresh();
+  });
+}
+// 对未过期的旧邀请补发扫码入口，沿用原来的额度与到期时间。
+function resend(g: any) {
+  run(async () => {
+    const data = await api("scan", { id: g.id });
+    Object.assign(form, {
+      name: g.name,
+      quota: data.remaining,
+      code: "",
+      platform: g.platform,
+    });
+    scan.value = true;
+    downloaded.value = false;
+    result.value = data;
+    modal.value = "result";
     await refresh();
   });
 }
@@ -286,11 +331,15 @@ const install = computed(
     "&name=NodeHub",
 );
 // 单次手动下载与客户端订阅刷新分开计数。
-async function downloadFile() {
+async function downloadFile(offline = false) {
   if (downloaded.value || busy.value) return;
   busy.value = true;
   try {
-    const r = await fetch(result.value.url + "?download=1");
+    const r = await fetch(
+      offline
+        ? result.value.directURL + "?offline=1"
+        : result.value.url + "?download=1",
+    );
     if (!r.ok) {
       notice("下载不可用，请检查个人订阅");
       return;
@@ -300,6 +349,7 @@ async function downloadFile() {
     a.download = client.value === "ios" ? "NodeHub.txt" : "NodeHub.yaml";
     a.click();
     downloaded.value = true;
+    if (offline) await refresh();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
   } catch {
     notice("下载失败，请检查网络");
@@ -458,7 +508,7 @@ const labels: Record<string, string> = {
           <button
             class="btn full"
             :disabled="busy || downloaded"
-            @click="downloadFile"
+            @click="downloadFile()"
           >
             <Download />{{
               downloaded
@@ -564,8 +614,7 @@ const labels: Record<string, string> = {
               <tbody>
                 <tr v-for="g in filtered" :key="g.id">
                   <td>
-                    <strong>{{ g.name }}</strong
-                    ><small
+                    <strong>{{ g.name }}</strong><small
                       >{{ clients[g.platform] }} · {{ modes[g.mode] }}</small
                     >
                   </td>
@@ -583,6 +632,15 @@ const labels: Record<string, string> = {
                   <td>{{ date(g.expires) }}</td>
                   <td>
                     <div v-if="!g.disabled" class="row">
+                      <button
+                        v-if="g.canScan && status(g) === '可兑换'"
+                        class="link"
+                        :disabled="busy"
+                        @click="resend(g)"
+                        title="沿用剩余次数，替换上次补发的直扫码"
+                      >
+                        补发直扫码
+                      </button>
                       <button
                         v-if="!g.revoked && g.expires > now"
                         class="link"
@@ -655,56 +713,114 @@ const labels: Record<string, string> = {
             发给 {{ form.name }} · 剩余 {{ left(result.expires) }} ·
             {{ form.quota }} 次兑换
           </p>
-          <div class="qr"><img :src="result.qr" alt="临时分享二维码" /></div>
-          <div class="field">
-            <input
-              readonly
-              :value="result.url"
-              @focus="($event.target as HTMLInputElement).select()"
-            /><button
-              type="button"
-              class="icon"
-              @click="copy(result.url)"
-              aria-label="复制分享链接"
-            >
-              <Copy />
-            </button>
-          </div>
-          <div v-if="form.code" class="hint">
-            另行发送提取码 <b>{{ form.code }}</b><button
-              type="button"
-              class="icon"
-              @click="copy(form.code)"
-            >
-              <Copy />
-            </button>
-          </div>
-          <div class="actions">
-            <a :href="result.qr" download="NodeHub.png" class="btn"
-              ><QrCode />保存二维码</a
-            ><button type="button" class="primary" @click="copy(result.url)">
-              <Copy />复制链接
-            </button>
-          </div>
-          <button
-            type="button"
-            class="full btn"
-            @click="
-              copy(
-                '请在 ' +
-                  date(result.expires) +
-                  ' 前打开链接领取个人订阅，兑换后请保存订阅地址。' +
-                  (form.code ? '提取码将单独发送。' : '') +
-                  '\n' +
-                  result.url,
-              )
-            "
+          <div
+            v-if="result.directURL && result.webQR"
+            class="segments share-tabs"
           >
-            复制分享文案
-          </button>
-          <p class="minor">
-            链接仅在此处显示，关闭前请保存。请勿把同一授权分给不同的人。
-          </p>
+            <button
+              type="button"
+              :class="{ chosen: scan }"
+              :aria-pressed="scan"
+              @click="scan = true"
+            >
+              <Smartphone />Clash Meta 直扫
+            </button>
+            <button
+              type="button"
+              :class="{ chosen: !scan }"
+              :aria-pressed="!scan"
+              @click="scan = false"
+            >
+              网页领取
+            </button>
+          </div>
+          <div
+            v-if="result.expires <= now || (downloaded && form.quota === 1)"
+            class="warning"
+          >
+            {{
+              downloaded ? "已下载离线配置，兑换次数已用完。" : "邀请已过期。"
+            }}
+          </div>
+          <template v-else>
+            <div class="qr share-qr">
+              <img
+                :src="shareQR"
+                :alt="scan ? 'Clash Meta 直扫二维码' : '网页领取二维码'"
+              />
+            </div>
+            <div class="scan-guide" v-if="scan">
+              <strong>Clash Meta → 配置 → ＋ → 从二维码导入</strong>
+              <p>
+                扫码后点保存。若出现
+                EOF，请暂停原代理后重试。导入后节点自动更新，整份配置无需定时刷新。
+              </p>
+            </div>
+            <div v-else class="scan-guide">
+              <strong>用相机或浏览器扫码领取</strong>
+              <p>
+                请勿在 Clash Meta 内扫描网页码。{{
+                  form.code ? "本次分享需在网页输入提取码。" : ""
+                }}
+              </p>
+            </div>
+            <div class="field">
+              <input
+                readonly
+                :value="shareURL"
+                @focus="($event.target as HTMLInputElement).select()"
+              /><button
+                type="button"
+                class="icon"
+                @click="copy(shareURL)"
+                aria-label="复制分享链接"
+              >
+                <Copy />
+              </button>
+            </div>
+            <div v-if="form.code" class="hint">
+              另行发送提取码 <b>{{ form.code }}</b><button
+                type="button"
+                class="icon"
+                @click="copy(form.code)"
+              >
+                <Copy />
+              </button>
+            </div>
+            <div class="actions">
+              <a
+                :href="shareQR"
+                :download="scan ? 'NodeHub-Clash-Meta.png' : 'NodeHub-Web.png'"
+                class="btn"
+                ><QrCode />保存二维码</a
+              ><button type="button" class="primary" @click="copy(shareURL)">
+                <Copy />复制链接
+              </button>
+            </div>
+            <button type="button" class="full btn" @click="copy(shareText)">
+              复制分享文案
+            </button>
+            <button
+              v-if="scan"
+              class="link full"
+              type="button"
+              :disabled="busy || downloaded"
+              @click="downloadFile(true)"
+            >
+              <Download />{{
+                downloaded ? "离线配置已下载" : "下载离线 YAML（消耗 1 次兑换）"
+              }}
+            </button>
+            <p class="minor">
+              {{
+                !result.url
+                  ? "沿用原邀请的次数和有效期，上一次补发的码失效。"
+                  : result.directURL
+                    ? "直扫和网页共用兑换次数。"
+                    : ""
+              }}链接仅在此处显示，关闭前请保存。
+            </p>
+          </template>
         </template>
         <template v-else>
           <template v-if="modal === 'create' || modal === 'replace'">
@@ -789,6 +905,13 @@ const labels: Record<string, string> = {
                 随机生成
               </button>
             </div>
+            <p v-if="['auto', 'android'].includes(form.platform)" class="minor">
+              {{
+                form.code
+                  ? "设置提取码后仅支持网页领取。清空提取码可使用 Clash Meta 直扫。"
+                  : "将生成 Clash Meta 直扫码及网页领取码。直扫无需打开网页，设置提取码后仅支持网页领取。"
+              }}
+            </p>
             <p class="minor">
               每人创建一份分享。兑换后的个人订阅可以反复更新，直到你停用或重置授权。变更访客线路可能导致其他访客短暂重连。
             </p>

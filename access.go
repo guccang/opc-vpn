@@ -33,10 +33,28 @@ func newPSK() string {
 }
 
 // 在服务端本地生成二维码，不使用外部二维码服务。
-func link(w http.ResponseWriter, url string, expires int64) {
+func qrData(url string) string {
 	img, err := qrcode.Encode(url, qrcode.Medium, 360)
 	must(err)
-	send(w, 200, map[string]any{"url": url, "qr": "data:image/png;base64," + base64.StdEncoding.EncodeToString(img), "expires": expires})
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(img)
+}
+
+// 只有未设置提取码的安卓和自动识别邀请可以被 Clash Meta 直接读取。
+func allowDirect(platform, pin string) bool {
+	return pin == "" && (platform == "android" || platform == "auto")
+}
+
+// 直扫和网页共用同一份邀请的次数、过期时间和撤销状态。
+func (h *hub) invitation(w http.ResponseWriter, token, platform, pin string, expires int64) {
+	page := h.origin + "/s/#" + token
+	out := obj{"url": page, "webQR": qrData(page), "expires": expires}
+	out["qr"] = out["webQR"]
+	if allowDirect(platform, pin) {
+		url := h.origin + "/import/" + token + ".yaml"
+		out["directURL"] = url
+		out["qr"] = qrData(url)
+	}
+	send(w, 200, out)
 }
 
 // 过滤不合理的时间、次数和提取码。
@@ -48,12 +66,12 @@ func valid(in input) bool {
 func (h *hub) list(w http.ResponseWriter) {
 	guests := []guest{}
 	events := []event{}
-	rows, err := h.db.Query("SELECT id,name,platform,mode,expires,quota,used,disabled,revoked,created FROM guest ORDER BY id DESC")
+	rows, err := h.db.Query("SELECT id,name,platform,mode,expires,quota,used,disabled,revoked,created,pin='' AND platform IN ('auto','android') FROM guest ORDER BY id DESC")
 	must(err)
 	defer rows.Close()
 	for rows.Next() {
 		var g guest
-		must(rows.Scan(&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created))
+		must(rows.Scan(&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created, &g.CanScan))
 		guests = append(guests, g)
 	}
 	must(rows.Err())
@@ -94,7 +112,7 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 	must(err)
 	record(t, id, "创建分享", in.Platform)
 	must(t.Commit())
-	link(w, h.origin+"/s/#"+token, expires)
+	h.invitation(w, token, in.Platform, in.Code, expires)
 }
 
 // 同步访客服务成功后才提交事务；故障时恢复数据库对应的配置。
@@ -120,13 +138,16 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 	defer t.Rollback()
 	var used int
 	var disabled bool
-	err = t.QueryRow("SELECT used,disabled FROM guest WHERE id=?", in.ID).Scan(&used, &disabled)
+	var platform string
+	err = t.QueryRow("SELECT used,disabled,platform FROM guest WHERE id=?", in.ID).Scan(&used, &disabled, &platform)
 	if err == sql.ErrNoRows || disabled {
 		fail(w, 409, "用户不存在或已停用")
 		return
 	}
 	must(err)
 	var token, kind string
+	_, err = t.Exec("DELETE FROM scan_alias WHERE invitation=(SELECT token FROM guest WHERE id=?)", in.ID)
+	must(err)
 	var exp int64
 	switch p {
 	case "/api/revoke":
@@ -155,27 +176,94 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 	record(t, in.ID, kind, "")
 	must(h.finish(t, used > 0 && p != "/api/revoke"))
 	if token != "" {
-		link(w, h.origin+"/s/#"+token, exp)
+		h.invitation(w, token, platform, in.Code, exp)
 		return
 	}
 	send(w, 200, true)
 }
 
-// GET 访问与链接预览不消耗次数，仅在确认兑换时签发订阅。
-func (h *hub) claim(w http.ResponseWriter, in input, redeem bool) {
+// 为仍可兑换的老邀请补发直扫入口。不重置凭据、不延长有效期，也不取回原链接。
+func (h *hub) resendScan(w http.ResponseWriter, id int64) {
+	t, err := h.db.Begin()
+	must(err)
+	defer t.Rollback()
+	var original, pin, platform string
+	var exp int64
+	var remaining int
+	err = t.QueryRow("SELECT token,pin,platform,expires,quota-used FROM guest WHERE id=? AND used<quota AND revoked=0 AND disabled=0 AND expires>unixepoch()", id).Scan(&original, &pin, &platform, &exp, &remaining)
+	if err == sql.ErrNoRows {
+		fail(w, 410, "邀请已失效或已领完")
+		return
+	}
+	must(err)
+	if !allowDirect(platform, pin) {
+		fail(w, 403, "此邀请需从网页领取")
+		return
+	}
+	token := rand.Text() + rand.Text()
+	_, err = t.Exec("INSERT INTO scan_alias(token,invitation) VALUES(?,?) ON CONFLICT(invitation) DO UPDATE SET token=excluded.token", digest(token), original)
+	must(err)
+	record(t, id, "补发直扫码", "android")
+	must(t.Commit())
+	url := h.origin + "/import/" + token + ".yaml"
+	send(w, 200, obj{"directURL": url, "qr": qrData(url), "expires": exp, "remaining": remaining})
+}
+
+// 直扫地址仅接受完整路径，忽略预取、预览与探测请求，避免误扣次数。
+func (h *hub) direct(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimPrefix(r.URL.Path, "/import/")
+	token, ok := strings.CutSuffix(raw, ".yaml")
+	if !ok || token == "" || strings.Contains(token, "/") {
+		http.NotFound(w, r)
+		return
+	}
+	purpose := strings.ToLower(r.Header.Get("Purpose") + " " + r.Header.Get("Sec-Purpose") + " " + r.Header.Get("X-Purpose"))
+	if strings.Contains(purpose, "prefetch") || strings.Contains(purpose, "preview") || r.Header.Get("Sec-Fetch-Dest") == "document" || strings.Contains(r.Header.Get("Accept"), "text/html") {
+		http.Error(w, "请使用 Clash Meta 的「从二维码导入」扫描此二维码。", http.StatusBadRequest)
+		return
+	}
+	mode := "scan"
+	if r.URL.Query().Get("offline") == "1" {
+		mode = "offline"
+	}
+	h.claim(w, input{Token: token, Platform: "android"}, r.Method == http.MethodGet, mode)
+}
+
+// 网页和直扫共用原子兑换事务；HEAD 只验证可用性。
+func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string) {
 	t, err := h.db.Begin()
 	must(err)
 	defer t.Rollback()
 	var id, exp int64
 	var used, quota int
-	var pin, platform, mode string
+	var pin, platform, mode, uid, psk string
 	key := digest(in.Token)
-	err = t.QueryRow("SELECT id,expires,used,quota,pin,platform,mode FROM guest WHERE token=? AND revoked=0 AND disabled=0 AND expires>unixepoch() AND used<quota", key).Scan(&id, &exp, &used, &quota, &pin, &platform, &mode)
+	if direct != "" {
+		var original string
+		err = t.QueryRow("SELECT invitation FROM scan_alias WHERE token=?", key).Scan(&original)
+		if err == nil {
+			key = original
+		} else if err != sql.ErrNoRows {
+			must(err)
+		}
+	}
+	err = t.QueryRow("SELECT id,expires,used,quota,pin,platform,mode,uuid,psk FROM guest WHERE token=? AND revoked=0 AND disabled=0 AND expires>unixepoch() AND used<quota", key).Scan(&id, &exp, &used, &quota, &pin, &platform, &mode, &uid, &psk)
 	if err == sql.ErrNoRows {
 		fail(w, 410, "链接已过期、被撤销或兑换次数已用完")
 		return
 	}
 	must(err)
+	if direct != "" {
+		if !allowDirect(platform, pin) {
+			fail(w, 403, "此邀请需从网页领取")
+			return
+		}
+		if !redeem {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(200)
+			return
+		}
+	}
 	if !redeem {
 		send(w, 200, map[string]any{"expires": exp, "remaining": quota - used, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix()})
 		return
@@ -201,11 +289,30 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool) {
 		fail(w, 410, "邀请已失效")
 		return
 	}
-	_, err = t.Exec("INSERT INTO grant_token VALUES(?,?,?)", digest(token), id, in.Platform)
-	must(err)
-	record(t, id, "兑换订阅", in.Platform)
+	kind := "兑换订阅"
+	if direct == "scan" {
+		kind = "安卓扫码导入"
+	}
+	if direct == "offline" {
+		kind = "离线下载"
+	} else {
+		_, err = t.Exec("INSERT INTO grant_token VALUES(?,?,?)", digest(token), id, in.Platform)
+		must(err)
+	}
+	record(t, id, kind, in.Platform)
 	must(h.finish(t, used == 0))
-	link(w, h.origin+"/sub/"+token, 0)
+	url := h.origin + "/sub/" + token
+	if direct != "" {
+		if direct == "offline" {
+			url = ""
+		}
+		data, _ := h.engine.profile("android", mode, uid, psk, false, url)
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Content-Disposition", "attachment; filename=NodeHub.yaml")
+		_, _ = w.Write([]byte(data))
+		return
+	}
+	send(w, 200, obj{"url": url, "qr": qrData(url), "expires": 0})
 }
 
 // 订阅可以反复刷新，不消耗邀请次数，禁用立即生效。
@@ -219,7 +326,7 @@ func (h *hub) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	must(err)
-	data, name := h.engine.profile(client, mode, uid, key, r.URL.Query().Has("download"))
+	data, name := h.engine.profile(client, mode, uid, key, r.URL.Query().Has("download"), "")
 	// 每次兑换可从领取页下载一份文件，后续客户端订阅刷新不受此限制。
 	if r.Method == "GET" && r.URL.Query().Has("download") {
 		res, e := h.db.Exec("INSERT OR IGNORE INTO file_claim VALUES(?,?)", digest(token), id)
