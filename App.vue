@@ -208,6 +208,19 @@ onMounted(async () => {
     }
   }
 });
+// 使用表单局部字段，关闭弹窗即丢弃输入，改密成功后重新加载登录页。
+function changePassword(event: Event) {
+  const fields = new FormData(event.currentTarget as HTMLFormElement);
+  run(async () => {
+    if (fields.get("newPassword") !== fields.get("confirmPassword"))
+      throw Error("两次输入的新密码不一致");
+    await api("password", Object.fromEntries(fields));
+    location.replace("/admin?password-changed=1");
+  });
+}
+// 一次性提示只保留操作结果，不记录密码。
+const passwordChanged = !visitor && location.search === "?password-changed=1";
+if (passwordChanged) history.replaceState(null, "", "/admin");
 // 管理员登录后清空输入框。
 function login() {
   run(async () => {
@@ -518,7 +531,8 @@ const labels: Record<string, string> = {
         <form v-if="page === 'login'" @submit.prevent="login">
           <div class="square"><LockKeyhole /></div>
           <h2>管理员登录</h2>
-          <p>使用独立的 NodeHub 管理密码。</p>
+          <p v-if="passwordChanged" role="status">密码已修改，所有管理会话已退出。请用新密码登录。</p>
+          <p v-else>使用独立的 NodeHub 管理密码。</p>
           <label>管理密码</label>
           <div class="field">
             <input
@@ -654,7 +668,9 @@ const labels: Record<string, string> = {
       <div class="wrap top">
         <div class="brand dark"><Network />NodeHub</div>
         <span class="divider"></span><span class="muted">管理控制台</span
-        ><button class="ghost" @click="logout"><LogOut />退出</button>
+        >
+        <button class="ghost" @click="open('password')"><LockKeyhole />修改密码</button>
+        <button class="ghost" @click="logout"><LogOut />退出</button>
       </div>
     </header>
     <main class="wrap">
@@ -872,8 +888,28 @@ const labels: Record<string, string> = {
       </footer>
     </main>
     <div v-if="modal" class="shade" :key="modal">
+      <form v-if="modal === 'password'" class="dialog" role="dialog" aria-modal="true"
+        aria-label="修改管理员密码" @submit.prevent="changePassword" @keydown.esc="close">
+        <div class="row title">
+          <h2>修改管理员密码</h2>
+          <button type="button" class="icon" @click="close" aria-label="关闭"><X /></button>
+        </div>
+        <p>保存后，所有管理员都需要重新登录。已连接的设备可继续使用。</p>
+        <label for="old-pass">当前密码</label>
+        <input id="old-pass" name="password" type="password" autocomplete="current-password" required autofocus />
+        <label for="new-pass">新密码</label>
+        <input id="new-pass" name="newPassword" type="password" autocomplete="new-password" required
+          placeholder="15 至 128 个字符，首尾不能有空白" />
+        <label for="confirm-pass">确认新密码</label>
+        <input id="confirm-pass" name="confirmPassword" type="password" autocomplete="new-password" required />
+        <p v-if="error" role="alert" class="err">{{ error }}</p>
+        <div class="actions">
+          <button type="button" @click="close" :disabled="busy">取消</button>
+          <button class="primary" :disabled="busy">{{ busy ? "保存中…" : "保存并重新登录" }}</button>
+        </div>
+      </form>
       <PlanManager
-        v-if="modal === 'manage'"
+        v-else-if="modal === 'manage'"
         :key="target.plan.revision"
         :id="target.id"
         :platform="target.platform"

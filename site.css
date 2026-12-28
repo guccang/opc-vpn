@@ -209,7 +209,7 @@ footer,
   background: #087d67;
   color: white;
 }
-.top button {
+.top button:first-of-type {
   margin-left: auto;
 }
 .divider {
@@ -1341,4 +1341,10 @@ progress::-moz-progress-bar {
   .sub-header { flex-wrap: wrap; }
   .sub-header select { flex-basis: 130px; }
   .sub-actions > * { font-size: 12px; }
+}
+/* 小屏保留两个管理操作的文字，避免顶栏横向滚动。 */
+@media (max-width: 520px) {
+  .top { gap: 6px; }
+  .top button { padding-inline: 5px; font-size: 14px; white-space: nowrap; }
+  .top button svg { display: none; }
 }

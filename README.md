@@ -8,6 +8,12 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 
 第三方依赖沿用各自的许可证。服务端直接链接 [sing-box](https://github.com/SagerNet/sing-box#license)，其许可证为 GPL-3.0-or-later。MITNC-1.0 的排除条款与 [GPLv3 第 10 条](https://www.gnu.org/licenses/gpl-3.0.html#section10) 对额外限制的规定存在冲突。分发包含 sing-box 的服务端二进制文件前，请先解决许可证兼容性问题。
 
+## 修改管理密码
+
+登录后点右上角「修改密码」，输入当前密码并两次输入新密码。新密码须为 15 至 128 个字符，首尾不能有空白。点「保存并重新登录」后，所有管理会话立即失效，请用新密码登录并更新自己的密码管理器。此操作不会修改服务器 SSH 密码、节点凭据或访客授权。
+
+首次修改前使用部署时的初始密码。首次修改后仅使用数据库中保存的 Argon2id 加盐哈希，重启后继续生效。恢复数据库备份也会将管理密码恢复到该备份时的状态。回退到不支持改密的旧版程序会重新启用初始密码。
+
 ## 给玩家分发共享授权
 
 1. 登录后台，点「创建分享 → 共享授权」，填写共享组备注。保留「自动」和「双节点」即可让玩家选择客户端。
@@ -86,7 +92,7 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 - 传输时按已认证用户检查剩余额度和到期时间，下载并发写入先预留再结算。每秒检查一次生效、到期及重置，并将增量写入 SQLite。正常退出会尝试结清。异常断电或进程崩溃可能丢失末次落盘后的增量。
 - 8443/TCP 使用 Let's Encrypt 公网 IP 证书。Certbot standalone 续期时需要公网 80/TCP 可达。续期钩子将证书和私钥原子替换至 `/etc/nodehub/site.pem`，新 TLS 连接自动加载。检查定时器用 `systemctl list-timers --all | grep certbot`。
 - 管理会话 8 小时有效，使用 Secure、HttpOnly、SameSite=Strict Cookie。登录和兑换有限速。站点应保持直连 HTTPS，不要在上游记录订阅请求路径。管理会话在服务重启后失效。
-- `/var/lib/nodehub/nodehub.db` 包含敏感节点凭据。请用 SQLite 在线备份或停机备份，并限制访问权限。删除数据库将导致所有访客授权失效。管理密码摘要位于 `/etc/nodehub/admin.env`。只使用高熵随机管理密码。
+- `/var/lib/nodehub/nodehub.db` 包含敏感节点凭据。请用 SQLite 在线备份或停机备份，并限制访问权限。删除数据库将导致所有访客授权失效。初始管理密码摘要位于 `/etc/nodehub/admin.env`。只使用高熵随机管理密码。
 - 新签发的长期订阅令牌使用 AES-256-GCM 加密保存。首次启动时在数据库旁生成独立的 `/var/lib/nodehub/nodehub.db.subkey`，仅服务账户可读写。请将密钥与数据库分开安全备份，恢复时使用相匹配的密钥。若密钥遗失或不匹配，已签发订阅仍可下载，查看和签发长期订阅暂停，恢复密钥后重启服务即可。
 - 排查服务使用 `systemctl status nodehub` 和 `journalctl -u nodehub`。停止分发服务会同时停止访客线路，原有个人线路继续运行。
 

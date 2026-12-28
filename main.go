@@ -61,6 +61,7 @@ type event struct {
 	At     int64  `json:"at"`
 }
 type input struct {
+	NewPassword, ConfirmPassword                string
 	SubscriptionID                              int64
 	ConnectionLimit                             *int
 	Shared                                      bool
@@ -93,7 +94,7 @@ func openHub(path, origin, admin string) *hub {
  `)
 	must(err)
 	migratePlans(db)
-	return &hub{vault: openSubscriptionStore(db, path), db: db, origin: origin, admin: admin, sessions: map[string]int64{}, tries: map[string]int{}}
+	return &hub{vault: openSubscriptionStore(db, path), db: db, origin: origin, admin: loadAdminPassword(db, admin), sessions: map[string]int64{}, tries: map[string]int{}}
 }
 
 // 启动或事务异常交给上层统一处理，不向访问者返回内部细节。
@@ -192,7 +193,7 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 429, "尝试过多，请十分钟后再试")
 			return
 		}
-		if !equal(digest(in.Password), h.admin) {
+		if !h.validPassword(in.Password) {
 			fail(w, 401, "管理密码不正确")
 			return
 		}
@@ -220,6 +221,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch p {
+	case "/api/password":
+		h.changePassword(w, in, ip)
 	case "/api/logout":
 		delete(h.sessions, digest(c.Value))
 		http.SetCookie(w, &http.Cookie{Name: c.Name, Path: "/", Secure: true, HttpOnly: true, MaxAge: -1})
