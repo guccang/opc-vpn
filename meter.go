@@ -3,6 +3,7 @@ package main
 
 import (
 	"io"
+	"maps"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -18,8 +19,9 @@ type traffic struct {
 
 type delta struct {
 	traffic
-	Last int64
-	Days map[int64]traffic
+	Last    int64
+	Days    map[int64]traffic
+	Sources map[sourceDay]traffic
 }
 
 type account struct {
@@ -155,7 +157,7 @@ func (a *account) add(up, down, now int64) {
 	if up+down == 0 {
 		return
 	}
-	day := (now + 8*3600) / 86400
+	day := beijingDay(now)
 	if a.Days == nil {
 		a.Days = make(map[int64]traffic)
 	}
@@ -214,10 +216,8 @@ func (l *ledger) snapshot() map[int64]delta {
 			continue
 		}
 		d := a.delta
-		d.Days = make(map[int64]traffic, len(a.Days))
-		for k, v := range a.Days {
-			d.Days[k] = v
-		}
+		d.Days = maps.Clone(a.Days)
+		d.Sources = maps.Clone(a.Sources)
 		result[id] = d
 	}
 	return result
@@ -242,16 +242,8 @@ func (l *ledger) publish(plans []rowPlan, paid map[int64]delta) {
 		if d, ok := paid[p.id]; ok {
 			a.Up -= d.Up
 			a.Down -= d.Down
-			for k, v := range d.Days {
-				day := a.Days[k]
-				day.Up -= v.Up
-				day.Down -= v.Down
-				if day.Up+day.Down == 0 {
-					delete(a.Days, k)
-				} else {
-					a.Days[k] = day
-				}
-			}
+			deductPaid(a.Days, d.Days)
+			deductPaid(a.Sources, d.Sources)
 			if a.Last == d.Last && a.Up+a.Down == 0 {
 				a.Last = 0
 			}
@@ -267,6 +259,20 @@ func (l *ledger) publish(plans []rowPlan, paid map[int64]delta) {
 		a.reset = p.NextReset
 		if !a.enabled && a.Last == 0 && a.Up+a.Down == 0 && a.reserved == 0 {
 			delete(l.accounts, p.id)
+		}
+	}
+}
+
+// 仅核销已提交的流量，快照之后同一日期和来源的新流量留在下批处理。
+func deductPaid[K comparable](pending, paid map[K]traffic) {
+	for key, v := range paid {
+		rest := pending[key]
+		rest.Up -= v.Up
+		rest.Down -= v.Down
+		if rest.Up == 0 && rest.Down == 0 {
+			delete(pending, key)
+		} else {
+			pending[key] = rest
 		}
 	}
 }

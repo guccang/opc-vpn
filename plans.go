@@ -303,6 +303,12 @@ func (p rowPlan) save(t *sql.Tx, d delta) error {
 			return err
 		}
 	}
+	// 来源与全组流量由同一事务提交，重试不会重复扣减额度。
+	for key, v := range d.Sources {
+		if err = saveSource(t, p.id, key, v, false); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

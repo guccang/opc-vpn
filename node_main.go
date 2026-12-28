@@ -143,6 +143,7 @@ func main() {
 	must(notifyReady())
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var cleaned int64
 	for {
 		select {
 		case <-ctx.Done():
@@ -157,6 +158,7 @@ func main() {
 
 			return
 		case <-ticker.C:
+			pruneIPHistory(h.db, time.Now().Unix(), &cleaned)
 			h.mu.Lock()
 			err := h.settle(time.Now().Unix(), false)
 			h.mu.Unlock()

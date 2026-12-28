@@ -53,6 +53,8 @@ func main() {
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, GetCertificate: certificate}, ErrorLog: log.New(io.Discard, "", 0)}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer cancel()
+	// 热升级期间旧代理继续转发。首次发现支持原生来源计量的代理即结束兼容采集。
+	go h.bridgeIPHistory(ctx, controlPath)
 	go func() {
 		if err := s.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatal(err)

@@ -127,6 +127,8 @@ func (c controlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h := c.node
+	// 新版代理自行写入来源日用量，旧版 Web 忽略此内网响应头。
+	w.Header().Set("X-NodeHub-IP-History", "native")
 	switch r.URL.Path {
 	case "/v1/sync":
 		h.mu.Lock()

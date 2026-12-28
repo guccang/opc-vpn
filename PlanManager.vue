@@ -16,6 +16,7 @@ import {
   QrCode,
 } from "@lucide/vue";
 import PeerPanel from "./PeerPanel.vue";
+import IPHistory from "./IPHistory.vue";
 import PlanFields from "./PlanFields.vue";
 import SubscriptionPanel from "./SubscriptionPanel.vue";
 import {
@@ -158,7 +159,7 @@ function submit() {
       <button
         type="button"
         :disabled="busy"
-        :class="{ chosen: tab === 'history' }"
+        :class="{ chosen: tab === 'history' || tab === 'ip-history' }"
         @click="section('history')"
       >
         <History />历史流量
@@ -226,7 +227,7 @@ function submit() {
         <template v-if="byIP">每 IP {{ plan.slots.perIP ? "最多 " + plan.slots.perIP + " 条连接" : "连接数不限" }}。全部断开后保留名额 {{ plan.slots.idle }} 秒，名额已满时已占用的 IP 仍可连接。</template>
         <template v-else>TCP 按连接、UDP 按会话计数，满额时拒绝新连接。</template>
       </p>
-      <PeerPanel v-if="limit && plan.state === 'active'" :id="id" :request="request" />
+      <PeerPanel v-if="limit && plan.state === 'active'" :id="id" :request="request" @history="section('ip-history')" />
       <template v-if="plan.state !== 'disabled'">
         <p
           v-if="
@@ -367,7 +368,12 @@ function submit() {
         <button :disabled="busy" class="primary">保存限制</button>
       </div>
     </template>
-    <template v-else>
+    <div v-else-if="limit" class="segments history-modes" aria-label="历史流量分类">
+      <button type="button" :class="{ chosen: tab === 'history' }" :aria-pressed="tab === 'history'" @click="section('history')">全组用量</button>
+      <button type="button" :class="{ chosen: tab === 'ip-history' }" :aria-pressed="tab === 'ip-history'" @click="section('ip-history')">IP 流量排行</button>
+    </div>
+    <IPHistory v-if="limit && tab === 'ip-history'" :id="id" :request="request" />
+    <template v-if="tab === 'history'">
       <div class="usage-box">
         <div class="usage-top">
           历史累计<b>{{ bytes(usage.total.up + usage.total.down) }}</b>

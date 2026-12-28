@@ -1,4 +1,4 @@
-// 共享授权的并发规则与临时来源统计。来源 IP 仅在内存中保留，不保存目的地址。
+// 共享授权的并发规则与实时来源统计。每日用量独立汇总，不保存目的地址。
 package main
 
 import (
@@ -101,6 +101,15 @@ func (b *binding) track(up, down, now int64) {
 		b.peer.Up += up
 		b.peer.Down += down
 		b.peer.Last = now
+		// 会话释放后仍需结清最后一次传输，历史增量独立于在线名额的生命周期。
+		if b.a.Sources == nil {
+			b.a.Sources = make(map[sourceDay]traffic)
+		}
+		key := sourceDay{beijingDay(now), b.peer.Addr}
+		v := b.a.Sources[key]
+		v.Up += up
+		v.Down += down
+		b.a.Sources[key] = v
 	}
 }
 

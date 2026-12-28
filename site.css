@@ -1064,6 +1064,16 @@ progress::-moz-progress-bar {
   max-height: 38vh;
   margin-top: 12px;
 }
+.history-modes {
+  margin-top: 15px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.history-modes button {
+  font-size: 13px;
+  min-height: 35px;
+  padding: 5px;
+}
 .history-scroll td,
 .history-scroll th {
   padding: 10px 6px;

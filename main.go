@@ -59,6 +59,8 @@ type event struct {
 	At     int64  `json:"at"`
 }
 type input struct {
+	Address, Date                               string
+	Days, Page                                  int
 	Slots                                       *slotRule
 	PeerID                                      uint64
 	NewPassword, ConfirmPassword                string
@@ -104,6 +106,7 @@ func openDatabase(path string) *sql.DB {
  `)
 	must(err)
 	migratePlans(db)
+	migrateIPHistory(db)
 	return db
 }
 
@@ -267,6 +270,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.subscriptions(w, in)
 	case "/api/history":
 		h.history(w, in.ID)
+	case "/api/ip-history":
+		h.ipHistory(w, in)
 	case "/api/create":
 		h.create(w, in)
 	case "/api/scan":

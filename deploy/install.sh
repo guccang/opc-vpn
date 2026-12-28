@@ -25,7 +25,12 @@ publish_assets() {
 
 # 比较文件内容，避免发布相同版本时无谓重启。
 publish_service() {
-  local name=$1 unit=$2 changed=0
+  local name=$1 unit=$2 changed=0 running
+  # 此前若只预置了新文件，显式发布代理时仍需比较当前运行的程序。
+  running=$(systemctl show -p MainPID --value "$unit" 2>/dev/null || true)
+  if [[ "$running" =~ ^[1-9][0-9]*$ ]] && ! test "$dir/$name" -ef "/proc/$running/exe"; then
+    changed=1
+  fi
   test -s "build/$name"
   test -s "deploy/$unit.service"
   if ! cmp -s "build/$name" "$dir/$name"; then
@@ -56,6 +61,16 @@ case "$mode" in
     test -x "$dir/nodehub-web"
     publish_service nodehub-engine nodehub-engine
     ;;
+  engine-next)
+    # 只允许单元兼容的已拆分部署。原子替换路径，当前代理仍持有原可执行文件。
+    systemctl is-active --quiet nodehub-engine
+    cmp -s deploy/nodehub-engine.service "$units/nodehub-engine.service"
+    test -s build/nodehub-engine
+    if ! cmp -s build/nodehub-engine "$dir/nodehub-engine"; then
+      install -m 755 build/nodehub-engine "$dir/nodehub-engine.next"
+      mv -f "$dir/nodehub-engine.next" "$dir/nodehub-engine"
+    fi
+    ;;
   install)
     test -x /usr/local/bin/verge-sing-box
     test -s build/nodehub-engine
@@ -84,7 +99,7 @@ case "$mode" in
     publish_service nodehub-web nodehub
     ;;
   *)
-    echo '用法: bash deploy/install.sh [assets|web|engine|install]' >&2
+    echo '用法: bash deploy/install.sh [assets|web|engine|engine-next|install]' >&2
     exit 2
     ;;
 esac

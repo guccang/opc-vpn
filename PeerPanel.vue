@@ -15,6 +15,7 @@ const props = defineProps<{
   id: number;
   request: (path: string, data: Record<string, unknown>) => Promise<{items: Peer[]}>;
 }>();
+const emit = defineEmits<{ history: [] }>();
 const expanded = ref(false);
 const rows = ref<Peer[]>([]);
 const error = ref("");
@@ -57,11 +58,14 @@ onUnmounted(() => clearInterval(timer));
 </script>
 <template>
   <div class="ip-panel">
-    <button type="button" class="link" :aria-expanded="expanded" @click="toggle">
-      {{ expanded ? "收起 IP 明细" : "查看 IP 明细" }}
-    </button>
+    <div class="row">
+      <button type="button" class="link" :aria-expanded="expanded" @click="toggle">
+        {{ expanded ? "收起 IP 明细" : "查看 IP 明细" }}
+      </button>
+      <button type="button" class="link" @click="emit('history')">IP 流量排行 →</button>
+    </div>
     <template v-if="expanded">
-      <p class="minor">显示本次占用期间的流量和最近活动。来源 IP 仅临时保存在内存中。</p>
+      <p class="minor">这里显示本次占用期间的流量和最近活动。来源 IP 的每日用量保留 90 天，可在「历史流量」查看。</p>
       <p v-if="error" class="err" role="alert">{{ error }}</p>
       <p v-if="message" class="sub-note" role="status">{{ message }}</p>
       <div v-if="selected" class="confirm-action">
