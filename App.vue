@@ -12,6 +12,8 @@ import PlanFields from "./PlanFields.vue";
 import PlanManager from "./PlanManager.vue";
 import {
   draft,
+  defaultSlots,
+  slotText,
   at,
   bytes,
   states,
@@ -88,6 +90,7 @@ const maxConnectionLimit = ref(0);
 const form = reactive({
   shared: false,
   connectionLimit: 0,
+  slots: defaultSlots(),
   policy: draft(),
   name: "",
   minutes: 10,
@@ -122,7 +125,7 @@ const shareText = computed(() => {
     "\n使用授权 · " +
     describe(form.policy) +
     (form.shared
-      ? `\n全组共享流量和期限，最多同时 ${result.value.connectionLimit} 条代理连接。满额请稍后重试。`
+      ? `\n全组共享流量和期限，${slotText(result.value)}。满额请稍后重试。`
       : "") +
     "\n邀请有效期至 " +
     until +
@@ -295,6 +298,7 @@ function open(action: string, g: any = null) {
   Object.assign(form, {
     name: g?.name || "",
     shared: Boolean(g?.connectionLimit),
+    slots: g?.plan?.slots ? { ...g.plan.slots } : defaultSlots(),
     connectionLimit: g?.connectionLimit || defaultConnectionLimit.value,
     policy: draft(g?.plan),
     minutes: 10,
@@ -333,10 +337,10 @@ setInterval(async () => {
   if (!groups.length) return;
   readingSlots = true;
   try {
-    const current = await api("connections");
-    for (const g of groups) g.connections = current[g.id] ?? 0;
+    const current = await api("connections", { action: "summary" });
+    for (const g of groups) g.occupancy = current[g.id] ?? null;
   } catch {
-    for (const g of groups) g.connections = null;
+    for (const g of groups) g.occupancy = null;
   } finally {
     readingSlots = false;
   }
@@ -390,6 +394,7 @@ function submit() {
         ? { id: target.value.id }
         : {
             ...form,
+            slots: form.shared && action === "create" ? form.slots : undefined,
             quota: form.shared ? 0 : form.quota,
             connectionLimit:
               form.shared && action === "create" ? form.connectionLimit : undefined,
@@ -574,7 +579,7 @@ const labels: Record<string, string> = {
           </p>
           <p class="policy-note">{{ describe(info.policy) }}</p>
           <p v-if="info.shared" class="minor">
-            全组共用期限、流量和 {{ info.connectionLimit }} 条代理连接。一个人可占多条，满额请稍后重试。领取不占用连接。
+            全组共用期限和流量，{{ slotText(info) }}。领取不占名额，满额请稍后重试。
           </p>
           <div class="hint">
             <Clock3 />邀请剩余时间 <b>{{ left(info.expires) }}</b>
@@ -610,7 +615,7 @@ const labels: Record<string, string> = {
             {{ clients[client] }} ·
             {{
               result.shared
-                ? `全组共享，最多 ${result.connectionLimit} 条并发连接`
+                ? `全组共享，${slotText(result)}`
                 : "仅供本人使用"
             }}
           </p>
@@ -765,12 +770,16 @@ const labels: Record<string, string> = {
                     <small
                       v-if="g.connectionLimit"
                       class="shared-live"
-                      :class="{ filled: g.connections >= g.connectionLimit }"
-                      >共享 {{ g.connections ?? "—" }} /
-                      {{ g.connectionLimit }} 条{{
-                        g.connections >= g.connectionLimit ? " · 已满" : ""
-                      }}</small
+                      :class="{ filled: g.plan.slots.mode === 'ip'
+                        ? g.occupancy?.held >= g.plan.slots.maxIPs
+                        : g.occupancy?.connections >= g.connectionLimit }"
                     >
+                      <template v-if="g.plan.slots.mode === 'ip'">
+                        IP 名额 {{ g.occupancy?.held ?? "—" }} / {{ g.plan.slots.maxIPs }}
+                        <br />{{ g.occupancy?.online ?? "—" }} 在线 · {{ g.occupancy?.connections ?? "—" }} 条连接
+                      </template>
+                      <template v-else>共享 {{ g.occupancy?.connections ?? "—" }} / {{ g.connectionLimit }} 条{{ g.occupancy?.connections >= g.connectionLimit ? " · 已满" : "" }}</template>
+                    </small>
                     <small
                       v-if="g.plan.state === 'active' && percent(g.plan) >= 90"
                       class="low-text"
@@ -917,7 +926,7 @@ const labels: Record<string, string> = {
         @copy="copy"
         :name="target.name"
         :plan="target.plan"
-        :connections="target.connections"
+        :occupancy="target.occupancy"
         :limit="target.connectionLimit"
         :max-limit="maxConnectionLimit"
         :usage="usage"
@@ -957,7 +966,7 @@ const labels: Record<string, string> = {
             {{ left(result.expires) }} ·
             {{
               form.shared
-                ? `不限次领取 · 共享 ${result.connectionLimit} 条并发连接`
+                ? `不限次领取 · ${slotText(result)}`
                 : form.quota + " 次兑换"
             }}
           </p>
@@ -1097,7 +1106,7 @@ const labels: Record<string, string> = {
                 result.resent
                   ? "网页和导入码沿用原邀请的领取规则。再次补发会替换这两个入口。"
                   : form.shared
-                    ? "全组共享使用期限和流量。一个玩家可占多条连接，满额后新连接需等待重试。"
+                    ? "全组共享使用期限和流量。满额时，新用户需等待名额释放。"
                     : result.directURL
                       ? "直扫和网页共用兑换次数。"
                       : ""
@@ -1207,6 +1216,7 @@ const labels: Record<string, string> = {
                   <PlanFields
                     v-model="form.policy"
                     v-model:connection-limit="form.connectionLimit"
+                    v-model:slots="form.slots"
                     :shared="form.shared"
                     :max-limit="maxConnectionLimit"
                   />

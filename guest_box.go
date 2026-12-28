@@ -86,9 +86,9 @@ func (g *guestBox) newOutbound(ctx context.Context, r adapter.Router, logger box
 	return &guestOutbound{raw.(*direct.Outbound), g, singService.FromContext[adapter.ConnectionManager](ctx)}, nil
 }
 
-// 每个已认证的 TCP 代理流占一个名额，在双向转发结束或拨号失败时释放。
+// 每个已认证的 TCP 代理流按组策略准入，在双向转发结束或拨号失败时释放。
 func (o *guestOutbound) NewConnection(ctx context.Context, c net.Conn, m adapter.InboundContext, done N.CloseHandlerFunc) {
-	b := o.owner.ledger.connect(m.User, &o.owner.closed)
+	b := o.owner.ledger.admit(m.User, &o.owner.closed, m.Source.Addr, c)
 	if b == nil {
 		N.CloseOnHandshakeFailure(c, done, net.ErrClosed)
 		return
@@ -96,9 +96,9 @@ func (o *guestOutbound) NewConnection(ctx context.Context, c net.Conn, m adapter
 	o.manager.NewConnection(ctx, o.Outbound, &meterConn{Conn: c, b: b}, m, b.onClose(done))
 }
 
-// 一个 UDP 会话只占一份名额。共享授权下默认最多空闲一分钟，保留 DNS 等更短的超时。
+// UDP 会话与 TCP 共用按组设置的计数规则。共享授权下默认最多空闲一分钟，保留 DNS 等更短的超时。
 func (o *guestOutbound) NewPacketConnection(ctx context.Context, c N.PacketConn, m adapter.InboundContext, done N.CloseHandlerFunc) {
-	b := o.owner.ledger.connect(m.User, &o.owner.closed)
+	b := o.owner.ledger.admit(m.User, &o.owner.closed, m.Source.Addr, c)
 	if b == nil {
 		N.CloseOnHandshakeFailure(c, done, net.ErrClosed)
 		return

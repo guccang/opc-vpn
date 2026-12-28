@@ -1348,3 +1348,22 @@ progress::-moz-progress-bar {
   .top button { padding-inline: 5px; font-size: 14px; white-space: nowrap; }
   .top button svg { display: none; }
 }
+
+/* 两种计数方式共用设置区域，来源明细在小屏上自动折行。 */
+.slot-guide > label { margin: 0 0 6px; }
+.slot-guide select { height: 39px; }
+.slot-row { margin-top: 10px; }
+.ip-panel { margin: 8px 0 4px; overflow-wrap: anywhere; }
+.ip-panel .minor { margin-top: 3px; }
+.ip-rows { max-height: 260px; overflow: auto; }
+.ip-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+  border-top: 1px solid var(--line);
+  padding: 11px 0;
+  font-size: 14px;
+}
+.ip-entry span { display: block; font-size: 13px; margin-top: 3px; }
+.ip-entry button { flex-shrink: 0; }

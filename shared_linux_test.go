@@ -161,4 +161,37 @@ func TestSharedRoutes(t *testing.T) {
 		t.Fatal("混合会话超限")
 	}
 	t.Log("双线路在线从 10 调到 20，分别拒绝第 11 和 21 条连接，关闭后可补位，19 TCP 加 1 UDP 也会满额")
+
+	// 在原有的 19 条 TCP 与 1 条 UDP 会话上切换模式，两个协议均应识别同一来源。
+	ipPlan := plan{State: "active", ConnectionLimit: 20, Slots: slotRule{Mode: "ip", MaxIPs: 1, PerIP: 22, Idle: 60}}
+	h.meters.publish([]rowPlan{{id: 1, shared: true, plan: ipPlan}}, nil)
+	if got := h.meters.occupancy(1); got != (slotCount{Connections: 20, Online: 1, Held: 1}) {
+		t.Fatal("旧会话来源不一致", got)
+	}
+	ss, vl := dial("tcp", ":33582"), dial("tcp", ":33583")
+	if !echo(ss) || !echo(vl) || !echo(u) || !echo(held[1]) {
+		t.Fatal("切换 IP 模式导致连接中断")
+	}
+	count(22)
+	if echo(dial("tcp", ":33582")) {
+		t.Fatal("单 IP 连接上限失效")
+	}
+	ipPlan.Slots.Mode = "connections"
+	h.meters.publish([]rowPlan{{id: 1, shared: true, plan: ipPlan}}, nil)
+	if !echo(ss) || !echo(vl) || !echo(u) || echo(dial("tcp", ":33583")) {
+		t.Fatal("切回连接模式时准入或保留错误")
+	}
+	rows, _, _ := h.meters.peerSnapshot(1, 0)
+	if len(rows) != 1 || rows[0].Addr.String() != host || rows[0].Up == 0 || rows[0].Down == 0 {
+		t.Fatal("双线路来源流量统计")
+	}
+	h.sessions[digest("local")] = time.Now().Unix() + 60
+	if planCall(h, "/api/peers", obj{"id": 1, "action": "kick", "peerID": rows[0].ID}, true).Code != 200 {
+		t.Fatal("断开来源失败")
+	}
+	count(0)
+	if echo(ss) || echo(vl) || !echo(dial("tcp", ":33582")) {
+		t.Fatal("断开或重新准入失败")
+	}
+	t.Log("双线路混合会话共用一个 IP 名额，两次热切换、单 IP 上限与断开重连均通过")
 }

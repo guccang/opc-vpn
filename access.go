@@ -45,9 +45,9 @@ func allowDirect(platform, pin string) bool {
 }
 
 // 直扫和网页共用同一份邀请的次数、过期时间和撤销状态。
-func (h *hub) invitation(token, platform, pin string, expires int64, limit int) obj {
+func (h *hub) invitation(token, platform, pin string, expires int64, limit int, slots slotRule) obj {
 	page := h.origin + "/s/#" + token
-	out := obj{"url": page, "webQR": qrData(page), "expires": expires, "connectionLimit": limit}
+	out := obj{"url": page, "webQR": qrData(page), "expires": expires, "connectionLimit": limit, "slots": slots}
 	out["qr"] = out["webQR"]
 	h.directOptions(out, token, platform, pin)
 	return out
@@ -83,7 +83,8 @@ func (h *hub) list(w http.ResponseWriter) {
 		must(rows.Scan(append([]any{&g.ID, &g.Name, &g.Platform, &g.Mode, &g.Expires, &g.Quota, &g.Used, &g.Disabled, &g.Revoked, &g.Created, &g.CanScan}, g.Plan.fields()...)...))
 		if g.Quota == 0 {
 			g.ConnectionLimit = g.Plan.ConnectionLimit
-			g.Connections = h.meters.connections(g.ID)
+			g.Occupancy = h.meters.occupancy(g.ID)
+			g.Connections = g.Occupancy.Connections
 		}
 		guests = append(guests, g)
 	}
@@ -123,6 +124,14 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 		fail(w, 400, err.Error())
 		return
 	}
+	slots := slotRule{Mode: "connections", MaxIPs: 10, PerIP: 500, Idle: 60}
+	if in.Slots != nil {
+		if err := in.Slots.check(in.Shared); err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		slots = *in.Slots
+	}
 	limit, err := groupLimit(in.Shared, defaultSharedLimit, in.ConnectionLimit)
 	if err != nil {
 		fail(w, 400, err.Error())
@@ -136,7 +145,7 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 	must(err)
 	id, err := r.LastInsertId()
 	must(err)
-	_, err = t.Exec("INSERT INTO plans(uid,days,starts,until_at,cap,cycle,connection_limit) VALUES(?,?,?,?,?,?,?)", id, v.Days, v.Starts, v.Until, v.Cap, v.Reset, limit)
+	_, err = t.Exec("INSERT INTO plans(uid,days,starts,until_at,cap,cycle,connection_limit,slot_mode,ip_max,ip_cap,ip_idle) VALUES(?,?,?,?,?,?,?,?,?,?,?)", id, v.Days, v.Starts, v.Until, v.Cap, v.Reset, limit, slots.Mode, slots.MaxIPs, slots.PerIP, slots.Idle)
 	must(err)
 	kind := "创建分享"
 	if in.Shared {
@@ -144,7 +153,7 @@ func (h *hub) create(w http.ResponseWriter, in input) {
 	}
 	record(t, id, kind, in.Platform)
 	must(t.Commit())
-	send(w, 200, h.invitation(token, in.Platform, in.Code, expires, limit))
+	send(w, 200, h.invitation(token, in.Platform, in.Code, expires, limit, slots))
 }
 
 // 撤销邀请不影响旧订阅，停用与重置则立即撤销订阅和已下载的节点凭据。
@@ -155,7 +164,8 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 	var shared, disabled bool
 	var platform string
 	var limit int
-	err = t.QueryRow("SELECT g.quota=0,g.disabled,g.platform,p.connection_limit FROM guest g JOIN plans p ON p.uid=g.id WHERE g.id=?", in.ID).Scan(&shared, &disabled, &platform, &limit)
+	var slots slotRule
+	err = t.QueryRow("SELECT g.quota=0,g.disabled,g.platform,p.connection_limit,p.slot_mode,p.ip_max,p.ip_cap,p.ip_idle FROM guest g JOIN plans p ON p.uid=g.id WHERE g.id=?", in.ID).Scan(&shared, &disabled, &platform, &limit, &slots.Mode, &slots.MaxIPs, &slots.PerIP, &slots.Idle)
 	if err == sql.ErrNoRows || disabled {
 		fail(w, 409, "用户不存在或已停用")
 		return
@@ -192,7 +202,7 @@ func (h *hub) change(w http.ResponseWriter, p string, in input) {
 	record(t, in.ID, kind, "")
 	must(h.reconcile(t, time.Now().Unix(), false, nil))
 	if token != "" {
-		send(w, 200, h.invitation(token, platform, in.Code, exp, limit))
+		send(w, 200, h.invitation(token, platform, in.Code, exp, limit, slots))
 		return
 	}
 	send(w, 200, true)
@@ -226,7 +236,7 @@ func (h *hub) resendScan(w http.ResponseWriter, id int64) {
 	must(err)
 	record(t, id, "补发分享链接", platform)
 	must(t.Commit())
-	out := h.invitation(token, platform, pin, exp, policy.ConnectionLimit)
+	out := h.invitation(token, platform, pin, exp, policy.ConnectionLimit, policy.Slots)
 	out["remaining"] = remaining
 	out["resent"] = true
 	send(w, 200, out)
@@ -285,7 +295,7 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 		}
 	}
 	if !redeem {
-		send(w, 200, map[string]any{"expires": exp, "remaining": max(0, quota-used), "shared": quota == 0, "connectionLimit": policy.ConnectionLimit, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix(), "policy": policy.terms})
+		send(w, 200, map[string]any{"expires": exp, "remaining": max(0, quota-used), "shared": quota == 0, "connectionLimit": policy.ConnectionLimit, "slots": policy.Slots, "protected": pin != "", "platform": platform, "mode": mode, "now": time.Now().Unix(), "policy": policy.terms})
 		return
 	}
 	if !platforms[in.Platform] || in.Platform == "auto" || (platform != "auto" && platform != in.Platform) {
@@ -359,6 +369,7 @@ func (h *hub) claim(w http.ResponseWriter, in input, redeem bool, direct string)
 	out["policy"] = policy.terms
 	out["shared"] = quota == 0
 	out["connectionLimit"] = policy.ConnectionLimit
+	out["slots"] = policy.Slots
 	if in.Platform == generic {
 		data, _ := h.engine.profile(generic, mode, uid, psk, true, "")
 		out["nodes"] = nodeCards(data)

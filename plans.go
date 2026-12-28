@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -29,6 +30,7 @@ type terms struct {
 }
 
 type plan struct {
+	Slots slotRule `json:"slots"`
 	terms
 	ConnectionLimit int `json:"-"`
 	traffic
@@ -79,6 +81,15 @@ func migratePlans(db *sql.DB) {
 	if !exists {
 		_, err = t.Exec("ALTER TABLE plans ADD COLUMN connection_limit INTEGER NOT NULL DEFAULT 0")
 		must(err)
+	}
+	// 增量迁移保留原连接数，IP 上限独立存储，旧组保持原计数方式。
+	for _, column := range []string{"slot_mode TEXT NOT NULL DEFAULT 'connections'", "ip_max INTEGER NOT NULL DEFAULT 10", "ip_cap INTEGER NOT NULL DEFAULT 500", "ip_idle INTEGER NOT NULL DEFAULT 60"} {
+		name, _, _ := strings.Cut(column, " ")
+		must(t.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('plans') WHERE name=?)", name).Scan(&exists))
+		if !exists {
+			_, err = t.Exec("ALTER TABLE plans ADD COLUMN " + column)
+			must(err)
+		}
 	}
 	_, err = t.Exec("UPDATE plans SET connection_limit=? WHERE connection_limit=0 AND uid IN (SELECT id FROM guest WHERE quota=0)", legacySharedLimit)
 	must(err)
@@ -193,6 +204,19 @@ func (p *rowPlan) edit(in input, now int64) (string, error) {
 			p.NextReset = 0
 		}
 		p.terms = v
+		if in.Slots != nil {
+			if err := in.Slots.check(p.shared); err != nil {
+				return "", err
+			}
+			if *in.Slots != p.Slots {
+				p.Slots = *in.Slots
+				p.ConnectionLimit = limit
+				if p.Slots.Mode == "ip" {
+					return fmt.Sprintf("按公网 IP 限制 · 最多 %d 个", p.Slots.MaxIPs), nil
+				}
+				return fmt.Sprintf("按实际连接限制 · 最多 %d 条", limit), nil
+			}
+		}
 		if limit != p.ConnectionLimit {
 			kind := fmt.Sprintf("调整并发上限 %d → %d 条", p.ConnectionLimit, limit)
 			p.ConnectionLimit = limit
@@ -238,11 +262,11 @@ func (p *rowPlan) edit(in input, now int64) (string, error) {
 	}
 }
 
-const planColumns = "p.days,p.starts,p.until_at,p.cap,p.cycle,p.activated,p.next_reset,p.up,p.down,p.last_seen,p.paused,p.state,p.revision,p.connection_limit"
+const planColumns = "p.days,p.starts,p.until_at,p.cap,p.cycle,p.activated,p.next_reset,p.up,p.down,p.last_seen,p.paused,p.state,p.revision,p.connection_limit,p.slot_mode,p.ip_max,p.ip_cap,p.ip_idle"
 
 // 列表、结算和查询使用同一列顺序。
 func (p *plan) fields() []any {
-	return []any{&p.Days, &p.Starts, &p.Until, &p.Cap, &p.Reset, &p.Activated, &p.NextReset, &p.Up, &p.Down, &p.Last, &p.Paused, &p.State, &p.Revision, &p.ConnectionLimit}
+	return []any{&p.Days, &p.Starts, &p.Until, &p.Cap, &p.Reset, &p.Activated, &p.NextReset, &p.Up, &p.Down, &p.Last, &p.Paused, &p.State, &p.Revision, &p.ConnectionLimit, &p.Slots.Mode, &p.Slots.MaxIPs, &p.Slots.PerIP, &p.Slots.Idle}
 }
 
 // 在事务中读取授权快照，不持有游标执行更新。
@@ -265,8 +289,8 @@ func loadPlans(t *sql.Tx) ([]rowPlan, error) {
 
 // 保存本期汇总以及按日历史。重置本期不删除历史。
 func (p rowPlan) save(t *sql.Tx, d delta) error {
-	_, err := t.Exec(`UPDATE plans SET days=?,starts=?,until_at=?,cap=?,cycle=?,activated=?,next_reset=?,up=?,down=?,last_seen=?,paused=?,state=?,revision=?,connection_limit=? WHERE uid=?`,
-		p.Days, p.Starts, p.Until, p.Cap, p.Reset, p.Activated, p.NextReset, p.Up, p.Down, p.Last, p.Paused, p.State, p.Revision, p.ConnectionLimit, p.id)
+	_, err := t.Exec(`UPDATE plans SET days=?,starts=?,until_at=?,cap=?,cycle=?,activated=?,next_reset=?,up=?,down=?,last_seen=?,paused=?,state=?,revision=?,connection_limit=?,slot_mode=?,ip_max=?,ip_cap=?,ip_idle=? WHERE uid=?`,
+		p.Days, p.Starts, p.Until, p.Cap, p.Reset, p.Activated, p.NextReset, p.Up, p.Down, p.Last, p.Paused, p.State, p.Revision, p.ConnectionLimit, p.Slots.Mode, p.Slots.MaxIPs, p.Slots.PerIP, p.Slots.Idle, p.id)
 	if err != nil {
 		return err
 	}

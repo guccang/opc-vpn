@@ -2,6 +2,8 @@
 package main
 
 import (
+	"io"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +23,9 @@ type delta struct {
 }
 
 type account struct {
+	rule  slotRule
+	peers map[netip.Addr]*peer
+	epoch *atomic.Bool
 	delta
 	limit                             int
 	sessions                          map[*binding]struct{}
@@ -29,11 +34,14 @@ type account struct {
 }
 
 type ledger struct {
+	sequence uint64
 	mu       sync.Mutex
 	accounts map[int64]*account
 }
 
 type binding struct {
+	peer     *peer
+	socket   io.Closer
 	ledger   *ledger
 	a        *account
 	closed   *atomic.Bool
@@ -43,6 +51,11 @@ type binding struct {
 
 // 将认证后的用户标签解析为内部编号，未知来源一律不转发。
 func (l *ledger) connect(user string, closed *atomic.Bool) *binding {
+	return l.admit(user, closed, netip.Addr{}, nil)
+}
+
+// TCP 和 UDP 只使用认证入站携带的实际来源，准入、去重和登记共用一把锁。
+func (l *ledger) admit(user string, closed *atomic.Bool, addr netip.Addr, socket io.Closer) *binding {
 	raw, ok := strings.CutPrefix(user, "guest-")
 	if !ok {
 		return nil
@@ -60,7 +73,11 @@ func (l *ledger) connect(user string, closed *atomic.Bool) *binding {
 	}
 	b := &binding{ledger: l, a: a, closed: closed, shared: a.limit > 0}
 	if b.shared {
-		if a.liveCount() >= a.limit {
+		if a.epoch != closed {
+			a.liveCount()
+			a.epoch = closed
+		}
+		if !a.register(l, b, addr.Unmap().WithZone(""), socket, now) {
 			return nil
 		}
 		if a.sessions == nil {
@@ -76,7 +93,7 @@ func (l *ledger) connect(user string, closed *atomic.Bool) *binding {
 func (a *account) liveCount() int {
 	for b := range a.sessions {
 		if b.closed.Load() {
-			delete(a.sessions, b)
+			b.detach(time.Now().Unix())
 		}
 	}
 	return len(a.sessions)
@@ -86,8 +103,7 @@ func (a *account) liveCount() int {
 func (b *binding) release() {
 	b.ledger.mu.Lock()
 	defer b.ledger.mu.Unlock()
-	b.released = true
-	delete(b.a.sessions, b)
+	b.detach(time.Now().Unix())
 }
 
 // 后台短轮询只取共享组当前占用，不触发计量落盘或引擎重载。
@@ -103,7 +119,7 @@ func (l *ledger) sharedCounts() map[int64]int {
 	return counts
 }
 
-// 管理界面只展示当前并发数，不收集玩家 IP 和目的地址。
+// 返回当前真实的 TCP 流与 UDP 会话总数。
 func (l *ledger) connections(id int64) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -170,6 +186,7 @@ func (b *binding) take(size int, download, packet bool) int {
 		b.a.reserved += n
 	} else {
 		b.a.add(n, 0, now)
+		b.track(n, 0, now)
 	}
 	return int(n)
 }
@@ -182,7 +199,9 @@ func (b *binding) paid(held, sent int) {
 	b.ledger.mu.Lock()
 	defer b.ledger.mu.Unlock()
 	b.a.reserved -= int64(held)
-	b.a.add(0, int64(sent), time.Now().Unix())
+	now := time.Now().Unix()
+	b.a.add(0, int64(sent), now)
+	b.track(0, int64(sent), now)
 }
 
 // 复制待入账增量，事务失败后仍可重试。网络收发不必等待磁盘写入。
@@ -240,6 +259,8 @@ func (l *ledger) publish(plans []rowPlan, paid map[int64]delta) {
 		a.enabled = p.State == "active"
 		// 在线改限只影响后续准入，保留同组全部在途会话和流量。降额后等占用降至上限以下再放行。
 		a.limit = p.ConnectionLimit
+		a.rule = p.Slots
+		a.expire(time.Now().Unix())
 		a.cap = p.Cap
 		a.used = p.Up + p.Down
 		a.until = p.Until

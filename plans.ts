@@ -6,7 +6,30 @@ export interface Terms {
   cap: number;
   reset: string;
 }
+// 两种模式分别记住上限，空闲释放时间以秒计。
+export interface Slots {
+  mode: "connections" | "ip";
+  maxIPs: number;
+  perIP: number;
+  idle: number;
+}
+export interface Occupancy {
+  online: number;
+  held: number;
+  connections: number;
+}
+// 新组沿用按连接计数，切换为按 IP 时使用独立的初值。
+export function defaultSlots(): Slots {
+  return { mode: "connections", maxIPs: 10, perIP: 500, idle: 60 };
+}
+// 分享弹窗、文案与领取页统一展示当前的计数单位。
+export function slotText(value: { slots?: Slots; connectionLimit: number }) {
+  const s = value.slots;
+  if (s?.mode !== "ip") return `最多 ${value.connectionLimit} 条并发连接`;
+  return `最多 ${s.maxIPs} 个公网 IP，${s.perIP ? "每 IP 最多 " + s.perIP + " 条连接" : "单 IP 连接数不限"}`;
+}
 export interface Plan extends Terms {
+  slots: Slots;
   state: string;
   up: number;
   down: number;

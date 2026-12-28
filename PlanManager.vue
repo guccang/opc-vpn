@@ -15,6 +15,7 @@ import {
   Activity,
   QrCode,
 } from "@lucide/vue";
+import PeerPanel from "./PeerPanel.vue";
 import PlanFields from "./PlanFields.vue";
 import SubscriptionPanel from "./SubscriptionPanel.vue";
 import {
@@ -26,6 +27,7 @@ import {
   percent,
   states,
   type Plan,
+  type Occupancy,
   type Usage,
 } from "./plans";
 const props = defineProps<{
@@ -35,7 +37,7 @@ const props = defineProps<{
   name: string;
   limit: number;
   maxLimit: number;
-  connections: number | null;
+  occupancy: Occupancy | null;
   plan: Plan;
   usage: Usage;
   busy: boolean;
@@ -54,7 +56,11 @@ const action = ref("");
 const amount = ref<number>(0);
 const edit = ref(draft(props.plan));
 const limitDraft = ref(props.limit);
-const full = computed(() => (props.connections ?? 0) >= props.limit);
+const slotsDraft = ref({ ...props.plan.slots });
+const byIP = computed(() => props.plan.slots.mode === "ip");
+const full = computed(() => byIP.value
+  ? (props.occupancy?.held ?? 0) >= props.plan.slots.maxIPs
+  : (props.occupancy?.connections ?? 0) >= props.limit);
 const total = computed(() => props.plan.up + props.plan.down);
 const labels: Record<string, string> = {
   pause: "暂停授权",
@@ -73,6 +79,7 @@ function choose(key: string) {
 function section(key: string) {
   edit.value = draft(props.plan);
   limitDraft.value = props.limit;
+  slotsDraft.value = { ...props.plan.slots };
   choose("");
   tab.value = key;
 }
@@ -83,6 +90,7 @@ function submit() {
     emit("send", {
       action: "save",
       policy: edit.value,
+      slots: props.limit ? slotsDraft.value : undefined,
       connectionLimit: props.limit ? limitDraft.value : undefined,
     });
   else if (action.value)
@@ -177,14 +185,16 @@ function submit() {
         </div>
       </div>
       <dl class="facts">
-        <template v-if="limit"
-          ><dt>共享并发连接</dt>
+        <template v-if="limit">
+          <dt>{{ byIP ? "公网 IP 名额" : "共享并发连接" }}</dt>
           <dd :class="{ red: full }">
-            {{ connections ?? "—" }} / {{ limit }} 条{{
-              full ? " · 已满" : ""
-            }}
-          </dd></template
-        >
+            <template v-if="byIP">{{ occupancy?.held ?? "—" }} / {{ plan.slots.maxIPs }} 个</template>
+            <template v-else>{{ occupancy?.connections ?? "—" }} / {{ limit }} 条</template>
+            {{ full ? " · 已满" : "" }}
+          </dd>
+          <dt>在线 IP</dt>
+          <dd>{{ occupancy?.online ?? "—" }} 个 · {{ occupancy?.connections ?? "—" }} 条连接</dd>
+        </template>
         <dt>生效时间</dt>
         <dd>
           {{
@@ -213,8 +223,10 @@ function submit() {
         <dd>{{ plan.last ? at(plan.last) : "暂无记录" }}</dd>
       </dl>
       <p v-if="limit" class="minor">
-        TCP 按连接、UDP 按会话计数，满额时拒绝新连接。此处的操作对整组玩家生效。
+        <template v-if="byIP">每 IP {{ plan.slots.perIP ? "最多 " + plan.slots.perIP + " 条连接" : "连接数不限" }}。全部断开后保留名额 {{ plan.slots.idle }} 秒，名额已满时已占用的 IP 仍可连接。</template>
+        <template v-else>TCP 按连接、UDP 按会话计数，满额时拒绝新连接。</template>
       </p>
+      <PeerPanel v-if="limit && plan.state === 'active'" :id="id" :request="request" />
       <template v-if="plan.state !== 'disabled'">
         <p
           v-if="
@@ -333,12 +345,13 @@ function submit() {
       <PlanFields
         v-model="edit"
         v-model:connection-limit="limitDraft"
+        v-model:slots="slotsDraft"
         :activated="plan.activated"
         :shared="limit > 0"
         :max-limit="maxLimit"
       />
-      <p v-if="limit && limitDraft < limit" class="minor">
-        调低上限会保留已有连接，占用降至新上限以下后才接受新连接。
+      <p v-if="limit && (slotsDraft.mode !== plan.slots.mode || limitDraft < limit || slotsDraft.maxIPs < plan.slots.maxIPs)" class="minor">
+        切换模式或调低上限会保留现有连接。新连接立即按新规则判断，原设备无需重新导入。
       </p>
       <p
         class="warning"

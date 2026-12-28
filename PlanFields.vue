@@ -1,10 +1,11 @@
 <!-- 创建和修改共用条件，邀请到期时间不参与授权计算。 -->
 <script setup lang="ts">
 import { ref } from "vue";
-import { cycles, GB, localInput, stamp, type Terms } from "./plans";
+import { cycles, GB, localInput, stamp, type Slots, type Terms } from "./plans";
 const policy = defineModel<Terms>({ required: true });
 // 与期限、流量分开传递，普通授权始终隐藏并发设置。
 const connectionLimit = defineModel<number>("connectionLimit");
+const slots = defineModel<Slots>("slots", { required: true });
 const props = defineProps<{
   activated?: number;
   shared: boolean;
@@ -54,6 +55,27 @@ function changeSize() {
 <template>
   <div class="plan-fields">
     <div v-if="shared" class="slot-guide">
+      <label for="slot-mode">并发限制模式</label>
+      <select id="slot-mode" v-model="slots.mode">
+        <option value="connections">按实际连接数</option>
+        <option value="ip">按公网 IP 数</option>
+      </select>
+      <template v-if="slots.mode === 'ip'">
+        <div class="slot-row">
+          <label for="ip-max">最大在线 IP 数</label>
+          <input id="ip-max" v-model.number="slots.maxIPs" type="number" min="1" :max="maxLimit" required />
+        </div>
+        <div class="slot-row">
+          <label for="ip-cap">单 IP 连接上限</label>
+          <input id="ip-cap" v-model.number="slots.perIP" type="number" min="0" max="10000" required />
+        </div>
+        <div class="slot-row">
+          <label for="ip-idle">空闲释放（秒）</label>
+          <input id="ip-idle" v-model.number="slots.idle" type="number" min="0" max="3600" required />
+        </div>
+        <p>同一公网 IP 在两条线路合占 1 个名额。单 IP 上限填 0 表示不限。最后一条连接断开后开始计时，填 0 立即释放。</p>
+      </template>
+      <template v-else>
       <div class="slot-row">
         <label for="connection-limit">并发连接上限（条）</label>
         <input
@@ -70,6 +92,7 @@ function changeSize() {
       <p>
         可填 1 至 {{ maxLimit }}。全组所有线路合计，领取不占名额。一个玩家可占多条，满额时拒绝新连接。
       </p>
+      </template>
     </div>
     <div class="pair">
       <div>
