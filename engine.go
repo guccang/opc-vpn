@@ -17,6 +17,10 @@ const binary = "/usr/local/bin/verge-sing-box"
 const sni = "www.apple.com"
 const cipher = "2022-blake3-aes-256-gcm"
 
+// 订阅、访客监听与管理端节点列表共用端口定义。
+const realityPort = 9443
+const ssPort = 8389
+
 type obj = map[string]any
 type reader interface {
 	Query(string, ...any) (*sql.Rows, error)
@@ -70,15 +74,15 @@ func (e *service) profile(client, mode, uid, key string, download bool, refreshU
 	var nodes []obj
 	if mode != "ss" {
 		names = append(names, "Reality")
-		nodes = append(nodes, obj{"name": "Reality", "type": "vless", "server": e.host, "port": 9443, "uuid": uid, "network": "tcp", "tls": true, "udp": true, "flow": "xtls-rprx-vision", "packet-encoding": "xudp", "servername": sni, "client-fingerprint": "chrome", "reality-opts": obj{"public-key": e.Public, "short-id": e.Short}})
+		nodes = append(nodes, obj{"name": "Reality", "type": "vless", "server": e.host, "port": realityPort, "uuid": uid, "network": "tcp", "tls": true, "udp": true, "flow": "xtls-rprx-vision", "packet-encoding": "xudp", "servername": sni, "client-fingerprint": "chrome", "reality-opts": obj{"public-key": e.Public, "short-id": e.Short}})
 		q := url.Values{"encryption": {"none"}, "security": {"reality"}, "type": {"tcp"}, "sni": {sni}, "pbk": {e.Public}, "sid": {e.Short}, "fp": {"chrome"}, "flow": {"xtls-rprx-vision"}}
-		links = append(links, "vless://"+uid+"@"+e.host+":9443?"+q.Encode()+"#Reality")
+		links = append(links, fmt.Sprintf("vless://%s@%s:%d?%s#Reality", uid, e.host, realityPort, q.Encode()))
 	}
 	if mode != "reality" {
 		names = append(names, "SS2022")
 		psk := e.SS + ":" + key
-		nodes = append(nodes, obj{"name": "SS2022", "type": "ss", "server": e.host, "port": 8389, "cipher": cipher, "password": psk, "udp": true})
-		links = append(links, "ss://"+cipher+":"+url.QueryEscape(psk)+"@"+e.host+":8389#SS2022")
+		nodes = append(nodes, obj{"name": "SS2022", "type": "ss", "server": e.host, "port": ssPort, "cipher": cipher, "password": psk, "udp": true})
+		links = append(links, fmt.Sprintf("ss://%s:%s@%s:%d#SS2022", cipher, url.QueryEscape(psk), e.host, ssPort))
 	}
 	if client == rocket || client == ng || client == generic {
 		content := strings.Join(links, "\n")

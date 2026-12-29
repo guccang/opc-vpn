@@ -24,6 +24,7 @@ import {
 } from "./plans";
 import ClientPicker from "./ClientPicker.vue";
 import NodeCards from "./NodeCards.vue";
+import NodeStatus from "./NodeStatus.vue";
 import { ref, reactive, computed, onMounted } from "vue";
 import {
   Network,
@@ -682,12 +683,13 @@ const labels: Record<string, string> = {
       <section class="heading">
         <div>
           <h1>节点分发</h1>
-          <p>管理临时邀请、授权期限与流量配额。</p>
+          <p>查看节点状态，管理临时邀请、授权期限与流量配额。</p>
         </div>
         <button class="primary" @click="open('create')">
           <Plus />创建分享
         </button>
       </section>
+      <NodeStatus :request="api" :paused="!!modal" />
       <section class="metrics">
         <div
           v-for="(m, i) in [

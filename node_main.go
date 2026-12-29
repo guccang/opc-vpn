@@ -40,10 +40,10 @@ func (e *service) sync(r reader) error {
 		listen = "0.0.0.0"
 	}
 	if rp == 0 {
-		rp = 9443
+		rp = realityPort
 	}
 	if sp == 0 {
-		sp = 8389
+		sp = ssPort
 	}
 	for rows.Next() {
 		var id int64

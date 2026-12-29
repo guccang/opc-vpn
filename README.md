@@ -8,6 +8,15 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 
 第三方依赖沿用各自的许可证。服务端直接链接 [sing-box](https://github.com/SagerNet/sing-box#license)，其许可证为 GPL-3.0-or-later。MITNC-1.0 的排除条款与 [GPLv3 第 10 条](https://www.gnu.org/licenses/gpl-3.0.html#section10) 对额外限制的规定存在冲突。分发包含 sing-box 的服务端二进制文件前，请先解决许可证兼容性问题。
 
+## 查看已部署节点
+
+登录后，首页「已部署节点」按访客和自用线路显示服务地址、端口、监听状态、TCP 连接数和延迟。展开时每 15 秒更新，也可手动刷新。后台标签页、弹窗打开时和面板收起时暂停轮询。
+
+- 访客端口为 Reality 9443 和 SS2022 8389。没有对应生效授权时允许待机。若系统启用了本项目原自用服务的 `verge-xray@reality` 或 `verge-xray@ss` 单元，还会显示对应的 443 或 8388 端口。自用服务由原单元独立管理。
+- 节点延迟取该端口外部已建立 TCP 连接的内核平滑往返时间中位数，每条连接计一个样本。排除本机回环、服务器自连、超过 60 秒未收到确认及重传退避中的连接。无新样本时，最多显示 10 分钟内的上次采样及原时间。没有样本显示横线。连接数不含 UDP 会话，可能与授权名额不同。
+- 监听表示本机端口已绑定。页面另测浏览器到管理页的 HTTP 往返耗时。某个用户的公网可达性、代理握手及目标网站的响应时间仍需从该客户端验证。
+- 管理员接口 `POST /api/nodes` 由 Web 账户运行 `/usr/bin/ss`（iproute2），仅查询固定线路，结果短缓存 3 秒。接口不暴露访客地址和凭据，不进行外部转发或消耗授权流量。采集失败单独提示，不影响原有代理转发。
+
 ## 修改管理密码
 
 登录后点右上角「修改密码」，输入当前密码并两次输入新密码。新密码须为 15 至 128 个字符，首尾不能有空白。点「保存并重新登录」后，所有管理会话立即失效，请用新密码登录并更新自己的密码管理器。此操作不会修改服务器 SSH 密码、节点凭据或访客授权。
@@ -147,6 +156,12 @@ journalctl -u nodehub -u nodehub-engine -n 50 --no-pager
 # 安装锁定依赖并构建前端
 npm ci
 npm run build
+
+# 只验证节点状态、端口复用和管理鉴权
+go test -tags=with_utls -run '^(TestNodeStatus|TestNodeSocketStats|TestClientSingleMode|TestClientShare|TestAdminPassword)$' -count=1 .
+
+# 在 Linux 以运行 Web 的账号读取真实监听与时延（独立内存库）
+go test -tags=with_utls,integration -run '^TestNodeStatusLinux$' -count=1 -v .
 
 # 验证来源日统计、时间范围、权限及兼容升级
 go test -tags=with_utls -run '^TestIPHistory' -count=1 .

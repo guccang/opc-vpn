@@ -21,8 +21,10 @@ import (
 
 const databasePath = "/var/lib/nodehub/nodehub.db"
 const controlPath = "/run/nodehub-engine/control.sock"
+const adminCookie = "__Host-nodehub"
 
 type hub struct {
+	nodes         nodeMonitor
 	remote        *controlClient
 	activeUsers   map[int64]string
 	vault         stdcipher.AEAD
@@ -196,6 +198,17 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mu.Lock()
+	// 节点采样只在鉴权时持有管理锁，读取系统状态时不阻塞订阅、领取和管理操作。
+	if r.URL.Path == "/api/nodes" {
+		_, ok := h.session(r, time.Now().Unix())
+		h.mu.Unlock()
+		if !ok {
+			fail(w, 401, "请登录管理后台")
+			return
+		}
+		h.nodeStatus(w)
+		return
+	}
 	defer h.mu.Unlock()
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	now := time.Now().Unix()
@@ -217,7 +230,7 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		key := rand.Text() + rand.Text()
 		h.sessions[digest(key)] = now + 28800
-		http.SetCookie(w, &http.Cookie{Name: "__Host-nodehub", Value: key, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: "/", MaxAge: 28800})
+		http.SetCookie(w, &http.Cookie{Name: adminCookie, Value: key, Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode, Path: "/", MaxAge: 28800})
 		send(w, 200, true)
 		return
 	case "/api/info", "/api/redeem":
@@ -228,8 +241,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.claim(w, in, p == "/api/redeem", "")
 		return
 	}
-	c, err := r.Cookie("__Host-nodehub")
-	if err != nil || h.sessions[digest(c.Value)] <= now {
+	key, ok := h.session(r, now)
+	if !ok {
 		fail(w, 401, "请登录管理后台")
 		return
 	}
@@ -237,8 +250,8 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/password":
 		h.changePassword(w, in, ip)
 	case "/api/logout":
-		delete(h.sessions, digest(c.Value))
-		http.SetCookie(w, &http.Cookie{Name: c.Name, Path: "/", Secure: true, HttpOnly: true, MaxAge: -1})
+		delete(h.sessions, key)
+		http.SetCookie(w, &http.Cookie{Name: adminCookie, Path: "/", Secure: true, HttpOnly: true, MaxAge: -1})
 		send(w, 200, true)
 	case "/api/list":
 		if !h.flushRuntime(w) {
@@ -281,4 +294,14 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// 调用方持有管理锁。过期或缺失的 Cookie 不允许读取后台状态。
+func (h *hub) session(r *http.Request, now int64) (string, bool) {
+	c, err := r.Cookie(adminCookie)
+	if err != nil {
+		return "", false
+	}
+	key := digest(c.Value)
+	return key, h.sessions[key] > now
 }
