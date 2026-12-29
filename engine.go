@@ -1,4 +1,4 @@
-// 访客引擎只接收已兑换且授权有效的用户，不读取所有者节点文件。
+// 节点引擎只接收已兑换且授权有效的用户。
 package main
 
 import (
@@ -17,7 +17,7 @@ const binary = "/usr/local/bin/verge-sing-box"
 const sni = "www.apple.com"
 const cipher = "2022-blake3-aes-256-gcm"
 
-// 订阅、访客监听与管理端节点列表共用端口定义。
+// 订阅、代理监听与管理端节点列表共用端口定义。
 const realityPort = 9443
 const ssPort = 8389
 

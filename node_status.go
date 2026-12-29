@@ -1,4 +1,4 @@
-// 仅管理端读取本机已部署线路的监听状态和 TCP 时延，不使用访客凭据发起探测。
+// 管理端只读取 NodeHub 分发的节点状态和 TCP 时延，不使用订阅凭据发起探测。
 package main
 
 import (
@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -21,7 +20,6 @@ import (
 
 type nodeStat struct {
 	Name        string   `json:"name"`
-	Scope       string   `json:"scope"`
 	Port        int      `json:"port"`
 	Expected    bool     `json:"expected"`
 	TCP         bool     `json:"tcp"`
@@ -45,13 +43,7 @@ type nodeMonitor struct {
 	read   func([]nodeStat, string) error
 }
 
-// 自用线路独立部署，仅识别已启用的指定单元，不把任意 HTTPS 服务当作 Reality。
-func ownerNodeEnabled(instance string) bool {
-	_, err := os.Stat("/etc/systemd/system/multi-user.target.wants/verge-xray@" + instance + ".service")
-	return err == nil
-}
-
-// 按实际激活的授权区分按需待机与异常停监听，不查询任何令牌或节点密钥。
+// 与订阅共用节点端口，按实际激活的授权区分按需待机与异常停监听。
 func (h *hub) deployedNodes() ([]nodeStat, error) {
 	var reality, ss bool
 	err := h.db.QueryRow(`SELECT COALESCE(MAX(g.mode!='ss'),0),COALESCE(MAX(g.mode!='reality'),0)
@@ -59,17 +51,10 @@ func (h *hub) deployedNodes() ([]nodeStat, error) {
 	if err != nil {
 		return nil, err
 	}
-	nodes := []nodeStat{
-		{Name: "Reality", Scope: "guest", Port: realityPort, Expected: reality},
-		{Name: "SS2022", Scope: "guest", Port: ssPort, Expected: ss},
-	}
-	if ownerNodeEnabled("reality") {
-		nodes = append(nodes, nodeStat{Name: "Reality", Scope: "owner", Port: 443, Expected: true})
-	}
-	if ownerNodeEnabled("ss") {
-		nodes = append(nodes, nodeStat{Name: "SS2022", Scope: "owner", Port: 8388, Expected: true})
-	}
-	return nodes, nil
+	return []nodeStat{
+		{Name: "Reality", Port: realityPort, Expected: reality},
+		{Name: "SS2022", Port: ssPort, Expected: ss},
+	}, nil
 }
 
 // 内核使用毫秒报告平滑往返时间。排除回环、自连、长期无确认和重传退避的样本。

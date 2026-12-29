@@ -9,14 +9,27 @@ import (
 	"time"
 )
 
-// 端口分别汇总，排除回环、自连、已关闭和重传退避连接的 RTT。
+// 回环、其他端口的监听和连接都不应影响空闲节点的统计。
+func TestNodeSocketIsolation(t *testing.T) {
+	nodes := []nodeStat{{Name: "Reality", Port: realityPort}, {Name: "SS2022", Port: ssPort}}
+	idle := `tcp LISTEN 0 4096 *:8389 *:*
+tcp LISTEN 0 4096 127.0.0.1:9443 0.0.0.0:*
+tcp LISTEN 0 4096 *:443 *:*
+udp UNCONN 0 0 *:8388 *:*
+tcp ESTAB 0 0 192.0.2.1:443 192.0.2.8:7004 rtt:1/1
+tcp ESTAB 0 0 192.0.2.1:8388 192.0.2.8:7005 rtt:2/1`
+	must(parseNodeSockets(strings.NewReader(idle), nodes, "192.0.2.1"))
+	if nodes[0].TCP || !nodes[1].TCP || nodes[1].UDP || nodes[0].Connections != 0 || nodes[1].Connections != 0 || nodes[0].RTT != nil || nodes[1].RTT != nil {
+		t.Fatal("空闲节点混入了回环或其他端口的状态", nodes)
+	}
+}
+
+// 按端口分别汇总，排除回环、自连、已关闭和重传退避连接的 RTT。
 func TestNodeSocketStats(t *testing.T) {
-	nodes := []nodeStat{{Name: "Reality", Port: 9443}, {Name: "SS2022", Port: 8389}, {Name: "SS2022", Port: 8388}, {Name: "Reality", Port: 443}}
+	nodes := []nodeStat{{Name: "Reality", Port: realityPort}, {Name: "SS2022", Port: ssPort}}
 	raw := `udp UNCONN 0 0 0.0.0.0:8389 0.0.0.0:*
 tcp LISTEN 0 4096 0.0.0.0:9443 0.0.0.0:* bbr cwnd:10
 tcp LISTEN 0 4096 0.0.0.0:8389 0.0.0.0:*
-tcp LISTEN 0 4096 *:8388 *:*
-tcp LISTEN 0 4096 127.0.0.1:443 0.0.0.0:*
 tcp ESTAB 0 0 192.0.2.1:9443 192.0.2.10:7000 bbr rto:400 rtt:170.100/7.803 lastack:100
 tcp ESTAB 0 0 192.0.2.1:9443 192.0.2.10:7001 bbr rtt:174.300/1.42 lastack:100
 tcp ESTAB 0 0 192.0.2.1:9443 192.0.2.12:7002 backoff:4 rtt:90/6 lastack:5000
@@ -37,9 +50,6 @@ tcp ESTAB 0 0 192.0.2.1:6543 192.0.2.9:7771 rtt:2/1`
 	if !b.TCP || !b.UDP || b.Connections != 3 || b.Samples != 3 || b.RTT == nil || *b.RTT != 19.2 {
 		t.Fatal("SS 统计错误", b)
 	}
-	if !nodes[2].TCP || nodes[2].UDP || nodes[2].RTT != nil || nodes[3].TCP {
-		t.Fatal("空闲、回环或 UDP 状态错误")
-	}
 }
 
 // 仅管理员可访问，短缓存可复用，采集失败不假装离线，不把对端地址带入响应。
@@ -56,8 +66,8 @@ func TestNodeStatus(t *testing.T) {
 			t.Fatal("节点采样阻塞了管理锁")
 		}
 		h.mu.Unlock()
-		if host != "127.0.0.1" || nodes[0].Port != 9443 || nodes[1].Port != 8389 {
-			t.Fatal("端口或主机错误")
+		if host != "127.0.0.1" || len(nodes) != 2 || nodes[0].Name != "Reality" || nodes[0].Port != 9443 || nodes[1].Name != "SS2022" || nodes[1].Port != 8389 {
+			t.Fatal("应只采集当前站点分发的两个节点", host, nodes)
 		}
 		if calls == 4 {
 			return errors.New("private probe error")
@@ -83,12 +93,15 @@ func TestNodeStatus(t *testing.T) {
 		if r.Code != 200 || r.Header().Get("Cache-Control") != "no-store" || strings.Contains(r.Body.String(), "203.0.113.") {
 			t.Fatal("状态接口异常", r.Code)
 		}
+		if strings.Contains(r.Body.String(), `"scope"`) {
+			t.Fatal("节点列表仍按用途分组")
+		}
 		var v nodeReport
 		must(json.Unmarshal(r.Body.Bytes(), &v))
 		return v
 	}
 	a := report()
-	if len(a.Items) < 2 || a.Items[0].Expected || a.Items[1].Expected || a.Items[0].RTT == nil || *a.Items[0].RTT != 125 || a.Items[0].SampledAt != a.CheckedAt {
+	if len(a.Items) != 2 || a.Items[0].Expected || a.Items[1].Expected || a.Items[0].RTT == nil || *a.Items[0].RTT != 125 || a.Items[0].SampledAt != a.CheckedAt {
 		t.Fatal("待机或首次时延错误", a)
 	}
 	report()

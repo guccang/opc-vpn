@@ -1,4 +1,4 @@
-// NodeHub 只通过 HTTPS 分发独立访客配置，站点与所有者线路相互隔离。
+// NodeHub 通过 HTTPS 分发节点配置并管理邀请和授权。
 package main
 
 import (

@@ -1,6 +1,6 @@
 # NodeHub
 
-NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 和 TypeScript 构建前端，独立 Web 服务在 8443 提供 HTTPS，常驻代理进程负责访客转发与计量，SQLite 保存邀请、授权、访客密钥、流量和操作记录。管理地址为 `https://公网IPv4:8443/admin`，无需域名。
+NodeHub 是部署在单台 Linux 主机上的节点分享后台。Vue 3 和 TypeScript 构建前端，独立 Web 服务在 8443 提供 HTTPS，常驻代理进程负责访客转发与计量，SQLite 保存邀请、授权、访客密钥、流量和操作记录。管理地址为 `https://公网IPv4:8443/admin`，无需域名。
 
 ## 许可证
 
@@ -8,11 +8,11 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 
 第三方依赖沿用各自的许可证。服务端直接链接 [sing-box](https://github.com/SagerNet/sing-box#license)，其许可证为 GPL-3.0-or-later。MITNC-1.0 的排除条款与 [GPLv3 第 10 条](https://www.gnu.org/licenses/gpl-3.0.html#section10) 对额外限制的规定存在冲突。分发包含 sing-box 的服务端二进制文件前，请先解决许可证兼容性问题。
 
-## 查看已部署节点
+## 查看节点状态
 
-登录后，首页「已部署节点」按访客和自用线路显示服务地址、端口、监听状态、TCP 连接数和延迟。展开时每 15 秒更新，也可手动刷新。后台标签页、弹窗打开时和面板收起时暂停轮询。
+登录后，首页「节点」列出 Reality 和 SS2022 的服务地址、端口、监听状态、TCP 连接数和延迟。展开时每 15 秒更新，也可手动刷新。后台标签页、弹窗打开时和面板收起时暂停轮询。
 
-- 访客端口为 Reality 9443 和 SS2022 8389。没有对应生效授权时允许待机。若系统启用了本项目原自用服务的 `verge-xray@reality` 或 `verge-xray@ss` 单元，还会显示对应的 443 或 8388 端口。自用服务由原单元独立管理。
+- 普通授权和共享授权使用同一组节点。面板只统计订阅使用的 Reality 9443/TCP 和 SS2022 8389/TCP、UDP。没有对应生效授权时，节点可进入待机。
 - 节点延迟取该端口外部已建立 TCP 连接的内核平滑往返时间中位数，每条连接计一个样本。排除本机回环、服务器自连、超过 60 秒未收到确认及重传退避中的连接。无新样本时，最多显示 10 分钟内的上次采样及原时间。没有样本显示横线。连接数不含 UDP 会话，可能与授权名额不同。
 - 监听表示本机端口已绑定。页面另测浏览器到管理页的 HTTP 往返耗时。某个用户的公网可达性、代理握手及目标网站的响应时间仍需从该客户端验证。
 - 管理员接口 `POST /api/nodes` 由 Web 账户运行 `/usr/bin/ss`（iproute2），仅查询固定线路，结果短缓存 3 秒。接口不暴露访客地址和凭据，不进行外部转发或消耗授权流量。采集失败单独提示，不影响原有代理转发。
@@ -120,8 +120,7 @@ NodeHub 是部署在单台 Linux 主机上的私人节点分享后台。Vue 3 �
 
 ## 运行边界
 
-- 原有个人代理服务独立运行。NodeHub 不读取原有节点的配置，不占用 443 和 8388。
-- NodeHub 集成 sing-box 1.14.11 的访客引擎，按需监听 9443/TCP 与 8389/TCP、UDP，无需统计端口。只有有效访客加入引擎。有效用户集合变化时会重建访客引擎，其他访客可能需短暂重连。全部用户失效后关闭监听。订阅通过 `Subscription-Userinfo` 响应头附带配额信息。
+- NodeHub 集成 sing-box 1.14.11，按需监听 9443/TCP 与 8389/TCP、UDP，无需统计端口。只有有效访客加入引擎。有效用户集合变化时会重建代理引擎，其他访客可能需短暂重连。全部用户失效后关闭监听。订阅通过 `Subscription-Userinfo` 响应头附带配额信息。
 - 传输时按已认证用户检查剩余额度和到期时间，下载并发写入先预留再结算。每秒检查一次生效、到期及重置，并将增量写入 SQLite。正常退出会尝试结清。异常断电或进程崩溃可能丢失末次落盘后的增量。
 - 8443/TCP 使用 Let's Encrypt 公网 IP 证书。Certbot standalone 续期时需要公网 80/TCP 可达。续期钩子将证书和私钥原子替换至 `/etc/nodehub/site.pem`，新 TLS 连接自动加载。检查定时器用 `systemctl list-timers --all | grep certbot`。
 - 管理会话 8 小时有效，使用 Secure、HttpOnly、SameSite=Strict Cookie。登录和兑换有限速。站点应保持直连 HTTPS，不要在上游记录订阅请求路径。管理会话在 Web 进程重启后失效。
@@ -158,7 +157,7 @@ npm ci
 npm run build
 
 # 只验证节点状态、端口复用和管理鉴权
-go test -tags=with_utls -run '^(TestNodeStatus|TestNodeSocketStats|TestClientSingleMode|TestClientShare|TestAdminPassword)$' -count=1 .
+go test -tags=with_utls -run '^(TestNodeStatus|TestNodeSocketStats|TestNodeSocketIsolation|TestClientSingleMode|TestClientShare|TestAdminPassword)$' -count=1 .
 
 # 在 Linux 以运行 Web 的账号读取真实监听与时延（独立内存库）
 go test -tags=with_utls,integration -run '^TestNodeStatusLinux$' -count=1 -v .

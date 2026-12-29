@@ -20,15 +20,15 @@ func TestNodeStatusLinux(t *testing.T) {
 	}
 	var report nodeReport
 	must(json.Unmarshal(r.Body.Bytes(), &report))
-	if len(report.Items) < 2 || report.CheckedAt <= 0 {
-		t.Fatal("节点信息不完整")
+	if len(report.Items) != 2 || report.Items[0].Port != realityPort || report.Items[1].Port != ssPort || report.CheckedAt <= 0 {
+		t.Fatal("节点列表与订阅端口不一致")
 	}
 	for _, n := range report.Items {
 		var median any = "暂无样本"
 		if n.RTT != nil {
 			median = *n.RTT
 		}
-		t.Logf("%s %s %d TCP=%t UDP=%t 连接=%d 退避=%d 样本=%d RTT(ms)=%v", n.Scope, n.Name, n.Port, n.TCP, n.UDP, n.Connections, n.Backoff, n.Samples, median)
+		t.Logf("%s %d TCP=%t UDP=%t 连接=%d 退避=%d 样本=%d RTT(ms)=%v", n.Name, n.Port, n.TCP, n.UDP, n.Connections, n.Backoff, n.Samples, median)
 		if n.Samples > n.Connections || n.Backoff+n.Samples > n.Connections || (n.Samples == 0) != (n.RTT == nil) {
 			t.Fatal("采样数据不一致")
 		}
