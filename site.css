@@ -244,6 +244,9 @@ small {
   gap: 14px;
   margin-bottom: 18px;
 }
+/* 引擎不可用时只展示监控与重试入口，避免把未同步的授权列表误读为空。 */
+.runtime-down { padding: 16px 20px; }
+.runtime-down .link { margin-left: 6px; }
 .metrics > div,
 .panel,
 .paper,

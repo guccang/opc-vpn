@@ -84,6 +84,8 @@ const guests = ref<any[]>([]),
   info = ref<any>({}),
   client = ref(""),
   code = ref("");
+// 代理进程停止时仍允许已登录管理员查看独立的节点监控。
+const runtimeDown = ref(false);
 const usage = ref<Usage>({ total: { up: 0, down: 0 }, days: [] });
 // 创建时使用服务端下发的新组默认值，打开旧组时使用它自己的并发上限。
 const defaultConnectionLimit = ref(0);
@@ -162,7 +164,7 @@ async function api(path: string, data: any = {}) {
     modal.value = "";
     result.value = {};
   }
-  if (!r.ok) throw Error(j.error || "操作未完成");
+  if (!r.ok) throw Object.assign(Error(j.error || "操作未完成"), { status: r.status });
   if (j.now) {
     offset = j.now - Date.now() / 1000;
     now.value = j.now;
@@ -184,7 +186,17 @@ async function run(fn: () => Promise<void>) {
 }
 // 管理员数据仅在通过身份校验后加载。
 async function refresh() {
-  const data = await api("list");
+  let data;
+  try {
+    data = await api("list");
+  } catch (e: any) {
+    // 列表接口在校验会话后才报告代理不可用。其他错误继续走登录或原有提示流程。
+    if (e.status !== 503) throw e;
+    runtimeDown.value = true;
+    page.value = "admin";
+    return;
+  }
+  runtimeDown.value = false;
   defaultConnectionLimit.value = data.defaultConnectionLimit;
   maxConnectionLimit.value = data.maxConnectionLimit;
   guests.value = data.guests;
@@ -685,11 +697,15 @@ const labels: Record<string, string> = {
           <h1>节点分发</h1>
           <p>查看节点状态，管理临时邀请、授权期限与流量配额。</p>
         </div>
-        <button class="primary" @click="open('create')">
+        <button v-if="!runtimeDown" class="primary" @click="open('create')">
           <Plus />创建分享
         </button>
       </section>
       <NodeStatus :request="api" :paused="!!modal" />
+      <div v-if="runtimeDown" class="panel runtime-down" role="status">
+        <p>暂时无法同步代理授权，仍可查看节点监控。<button class="link" @click="run(refresh)">重新连接</button></p>
+      </div>
+      <template v-else>
       <section class="metrics">
         <div
           v-for="(m, i) in [
@@ -897,6 +913,7 @@ const labels: Record<string, string> = {
             : "显示最近 200 条记录，时间按本机时区显示。"
         }}
       </footer>
+      </template>
     </main>
     <div v-if="modal" class="shade" :key="modal">
       <form v-if="modal === 'password'" class="dialog" role="dialog" aria-modal="true"

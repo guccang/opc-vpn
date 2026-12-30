@@ -25,6 +25,7 @@ const adminCookie = "__Host-nodehub"
 
 type hub struct {
 	nodes         nodeMonitor
+	health        *sql.DB
 	remote        *controlClient
 	activeUsers   map[int64]string
 	vault         stdcipher.AEAD
@@ -61,6 +62,7 @@ type event struct {
 	At     int64  `json:"at"`
 }
 type input struct {
+	Hours                                       int
 	Address, Date                               string
 	Days, Page                                  int
 	Slots                                       *slotRule
@@ -199,14 +201,18 @@ func (h *hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.mu.Lock()
 	// 节点采样只在鉴权时持有管理锁，读取系统状态时不阻塞订阅、领取和管理操作。
-	if r.URL.Path == "/api/nodes" {
+	if r.URL.Path == "/api/nodes" || r.URL.Path == "/api/node-history" {
 		_, ok := h.session(r, time.Now().Unix())
 		h.mu.Unlock()
 		if !ok {
 			fail(w, 401, "请登录管理后台")
 			return
 		}
-		h.nodeStatus(w)
+		if r.URL.Path == "/api/node-history" {
+			h.nodeHistory(w, r, in)
+		} else {
+			h.nodeStatus(w)
+		}
 		return
 	}
 	defer h.mu.Unlock()

@@ -34,3 +34,28 @@ func TestNodeStatusLinux(t *testing.T) {
 		}
 	}
 }
+
+// 显式部署验收使用临时授权和独立监控库，只在已有双节点主机上检查监听和出口。
+func TestNodeHealthLinux(t *testing.T) {
+	h := openHub(":memory:", testOrigin, "")
+	defer h.db.Close()
+	h.engine = &fakeEngine{}
+	newSubscriber(t, h, terms{})
+	var err error
+	h.health, err = openHealth(":memory:")
+	must(err)
+	defer h.health.Close()
+	must(h.sampleHealth(t.Context()))
+	r := planCall(h, "/api/node-history", obj{"action": "chart", "hours": 1}, true)
+	var report healthReport
+	must(json.Unmarshal(r.Body.Bytes(), &report))
+	if r.Code != 200 || len(report.Series) != 3 {
+		t.Fatal("监控读取失败", r.Code)
+	}
+	for _, s := range report.Series {
+		if s.Checks != 1 || s.Failed != 0 || s.Latest == nil || len(s.Points) != 1 {
+			t.Fatal("实机检查失败", s)
+		}
+		t.Logf("port=%d result=%s clientSamples=%d", s.Port, s.Latest.Code, s.Latest.Samples)
+	}
+}

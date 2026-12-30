@@ -2,6 +2,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { Activity, ChevronDown, CircleHelp, RefreshCw, Server } from "@lucide/vue";
+import NodeHealth from "./NodeHealth.vue";
 
 interface Line {
   name: "Reality" | "SS2022";
@@ -21,7 +22,7 @@ interface Report {
   items: Line[];
 }
 const props = defineProps<{
-  request: (path: string) => Promise<Report>;
+  request: (path: string, data?: object) => Promise<any>;
   paused: boolean;
 }>();
 const locationHost = location.hostname;
@@ -31,6 +32,7 @@ const loading = ref(false);
 const open = ref(true);
 const help = ref(false);
 const webMs = ref<number | null>(null);
+const health = ref<InstanceType<typeof NodeHealth>>();
 
 // 无有效授权时节点按需待机。SS2022 还需检查 UDP 监听。
 function state(n: Line) {
@@ -68,6 +70,11 @@ async function refresh() {
     webMs.value = await web;
     loading.value = false;
   }
+}
+// 手动刷新只重新读取服务端已采集的数据，不改变定时检查频率。
+function refreshAll() {
+  refresh();
+  health.value?.refresh();
 }
 // 对话框、后台标签页和收起状态不轮询。
 function poll() {
@@ -107,7 +114,7 @@ onUnmounted(() => {
         <button type="button" class="icon" aria-label="延迟说明" title="延迟说明" :aria-expanded="help" @click="help = !help">
           <CircleHelp />
         </button>
-        <button type="button" class="link" aria-label="刷新节点状态" :disabled="loading" @click="refresh">
+        <button type="button" class="link" aria-label="刷新节点状态" :disabled="loading" @click="refreshAll">
           <RefreshCw :class="{ rotating: loading }" />刷新
         </button>
       </div>
@@ -150,6 +157,7 @@ onUnmounted(() => {
         </div>
       </div>
       <p v-else class="notice" role="status">正在读取节点状态…</p>
+      <NodeHealth ref="health" :request="request" :paused="paused || !open" />
     </div>
   </section>
 </template>
